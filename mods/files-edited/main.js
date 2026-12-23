@@ -401,7 +401,10 @@ export default class Files extends View {
 
   resetForVisit(next, cwd, on, cx) {
     if (this.context) {
-      this.saved.set(this.context.key, { folders: this.folders, file: this.file });
+      const draft = this.file && this.fileDirty && this.code
+        ? { path: this.file, value: this.code.value(), original: this.fileOriginal, mdRaw: this.mdRaw }
+        : null;
+      this.saved.set(this.context.key, { folders: this.folders, file: this.file, draft });
       this.context.watch?.pending?.cancel();
     }
     const saved = this.saved.get(next);
@@ -433,7 +436,10 @@ export default class Files extends View {
     this.error = null;
     this.limited = false;
     this.loading = false;
-    if (saved?.file) this.show(saved.file, cx);
+    if (saved?.file) {
+      const draft = saved.draft?.path === saved.file ? saved.draft : null;
+      this.show(saved.file, cx, draft);
+    }
   }
 
   async fetchBranch(root, on) {
@@ -572,7 +578,7 @@ export default class Files extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "for-each-ref", "--format=%(refname:short)", "refs/heads"], { cwd: root, on });
+        const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], { cwd: root, on });
         if (!this.current(context) || !this.branchMenu) return;
         if (r.code !== 0) throw new Error(r.stderr || "Cannot list branches");
         this.branches = r.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -1386,6 +1392,7 @@ export default class Files extends View {
     this.fileSaving = false;
     this.fileReloading = false;
     this.fileTruncated = false;
+    this.confirmBackFile = null;
   }
 
   loadText(path, context, root, on, cx) {
@@ -1404,10 +1411,18 @@ export default class Files extends View {
     });
   }
 
-  show(path, cx) {
+  show(path, cx, draft = null) {
     this.resetPreview(path);
     if (!path || !cx) return;
     const context = this.context, root = this.root, on = this.on;
+    if (draft) {
+      this.fileOriginal = draft.original;
+      this.fileDirty = true;
+      this.mdRaw = Boolean(draft.mdRaw);
+      this.code = this.createEditorState(path, draft.value, Boolean(on));
+      cx.notify();
+      return;
+    }
     if (this.isImageFile(path)) {
       if (on) { this.fileError = "Remote image preview is not available"; cx.notify(); return; }
       this.loadImage(path, context, root, cx);
@@ -1622,8 +1637,9 @@ export default class Files extends View {
       .when(bare, el => el.text_size(12.5))
       .when(!bare, el => el.border_b(1).border_color(t.border))
       .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => {
-        if (this.fileDirty) {
-          this.showNotice("Unsaved changes — press Ctrl+S to save", "error", 2500);
+        if (this.fileDirty && this.confirmBackFile !== this.file) {
+          this.confirmBackFile = this.file;
+          this.showNotice("Unsaved changes — press ← again to discard, or Ctrl+S to save", "error", 3000);
           cx.notify();
           return;
         }

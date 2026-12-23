@@ -486,6 +486,11 @@ export default class Changes extends View {
   }
 
   commit(cx) {
+    if (this.files.some(f => f.status === "U")) {
+      this.note = "Resolve merge conflicts before committing";
+      cx?.notify?.();
+      return;
+    }
     const message = this.message.trim();
     if (!message) return;
     const stagedCount = this.files.filter(f => f.staged).length;
@@ -526,7 +531,7 @@ export default class Changes extends View {
       cx?.notify?.();
       return;
     }
-    const cmd = this.hasHead ? ["reset", "HEAD"] : ["rm", "-r", "--cached", "-f", "."];
+    const cmd = this.hasHead ? ["reset", "HEAD", "--", "."] : ["rm", "-r", "--cached", "-f", "."];
     this.runGitAction("unstage", "Unstage all", [cmd], "Unstaged all", cx);
   }
 

@@ -201,4 +201,25 @@ describe("yudopr-changes runGitAction", () => {
     await changes.applyStatusEntries("D:\\Repo", null, git, "M  a.js\0", syncInfo, { key: "k" });
     assert.equal(loadedDiff, false);
   });
+
+  it("commit refuses to run git add -A and commit while merge conflicts remain", () => {
+    const calls = [];
+    const changes = new Changes();
+    changes.message = "bad commit";
+    changes.files = parseStatusFiles(["UU conflict.js"], {});
+    changes.runGitAction = (_k, _l, cmds) => { calls.push(cmds); };
+    changes.commit({ notify: () => {} });
+    assert.deepEqual(calls, []);
+    assert.match(changes.note ?? "", /conflict/i);
+  });
+
+  it("unstageAll uses reset HEAD -- . so MERGE_HEAD is preserved after resolving conflicts", () => {
+    const calls = [];
+    const changes = new Changes();
+    changes.hasHead = true;
+    changes.files = parseStatusFiles(["M  resolved.js"], {});
+    changes.runGitAction = (_k, _l, cmds) => { calls.push(cmds); };
+    changes.unstageAll({ notify: () => {} });
+    assert.deepEqual(calls, [[["reset", "HEAD", "--", "."]]]);
+  });
 });

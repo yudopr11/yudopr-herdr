@@ -371,4 +371,36 @@ describe("Files + FilesMenu integration", () => {
       delete globalThis.__testHerdr.exec;
     }
   });
+
+  it("resetForVisit saves and restores unsaved editor draft when switching folders and back", () => {
+    const f = makeFiles({ root: "D:\\FolderA" });
+    f.saved = new Map();
+    f.context = { key: "A", cwd: "D:\\FolderA", on: undefined };
+    f.file = "notes.txt";
+    f.fileOriginal = "saved text";
+    f.fileDirty = true;
+    f.code = { value: () => "unsaved draft", release: () => {} };
+    f.mdRaw = false;
+    f.isImageFile = () => false;
+
+    const restored = [];
+    f.createEditorState = (path, value, readonly) => {
+      restored.push({ path, value, readonly });
+      return { value: () => value, release: () => {} };
+    };
+
+    const cx = { spawn: () => {}, notify: () => {} };
+    // Leave FolderA -> FolderB
+    f.resetForVisit("B", "D:\\FolderB", undefined, cx);
+    assert.equal(f.saved.get("A").draft.value, "unsaved draft");
+    assert.equal(f.file, null);
+
+    // Return FolderB -> FolderA
+    f.resetForVisit("A", "D:\\FolderA", undefined, cx);
+    assert.equal(f.file, "notes.txt");
+    assert.equal(f.fileDirty, true);
+    assert.equal(f.fileOriginal, "saved text");
+    assert.equal(f.code.value(), "unsaved draft");
+    assert.deepEqual(restored, [{ path: "notes.txt", value: "unsaved draft", readonly: false }]);
+  });
 });
