@@ -9,13 +9,15 @@ Herdr's main window restyled into a sharp, monochrome workspace with `0px` corne
 - The same core structure as Herdr's `main` layout: a 268px sidebar with spaces and agents, a 46px tab bar, a main terminal sheet, and a collapsible 368px right panel (`Files` and `Changes`).
 - Sharp monochrome styling everywhere: `0px` sheet and pane corners, `1px` borders using the `border` theme token, square tabs without curved SVG connectors, and a `35px` `+` button in the tab bar.
 - Paired `yulog-dark` (`#000000` canvas, `#09090b` chrome, `#ffffff` accent) and `yulog-light` (`#ffffff` canvas, `#f4f4f5` chrome, `#000000` accent) themes.
-- The `files-edited` explorer in the right panel: git branch indicator, git-status color coding and folder dots, New File, Rename (`F2`), Copy Path, Delete confirmation, Markdown Edit/Preview toggle, and an inline local file editor with `Ctrl+S` / `Cmd+S`.
+- The `files-edited` explorer in the right panel: git branch indicator & switcher, git-status color coding and folder dots, New File, New Folder, Rename (`F2`), Copy Path, Delete confirmation, empty-space right-click, `Ctrl+F` repo-wide quick filter, Windows-style marquee drag selection, auto-refreshing previews, Markdown Edit/Preview toggle, and an inline local file editor with `Ctrl+S` / `Cmd+S`.
+- The `yudopr-changes` panel in the right panel: Stage/Unstage per file and bulk (`+ All` / `− All`), two-click Discard, `Fetch` / `Pull` / `Push` with live ahead/behind counts, `Stash` / `Pop`, manual refresh (`↻`), and a `History` view for the last 20 commits.
 
 ## How it behaves
 
 - All standard Herdr `main` layout options work: `pane_gaps` (`off`, `4`, `8`, `12`), `sidebar_button` (`rail` or `hide`), `space_marks` (`color` or `letter`), and `helpers` (`show` or `folded`).
-- Right-clicking files or folders in `files-edited` opens `files-menu` as a floating overlay for context actions, New File / Rename prompts, and Delete confirmation.
-- Pressing `F2` with a single item selected opens the rename prompt. Pressing `Ctrl+S` (Windows/Linux) or `Cmd+S` (macOS) saves inside the inline file editor.
+- Right-clicking files, folders, or empty space in `files-edited` opens `files-menu` as a floating overlay for context actions, New File / New Folder / Rename prompts, and Delete confirmation (Recycle Bin on local Windows, permanent delete on WSL/remote).
+- Pressing `Ctrl+F` / `Cmd+F` toggles the quick filter bar in `files-edited`, searching loaded folders and matching unloaded repo files via `git ls-files`. Dragging in `files-edited` draws a Windows-style marquee rectangle to select contiguous items.
+- Pressing `F2` with a single item selected opens the rename prompt. Pressing `Ctrl+S` (Windows/Linux) or `Cmd+S` (macOS) saves inside the inline file editor. Open text, Markdown, and local image previews auto-refresh when changed on disk.
 - Activating `yudopr` leaves shipped Herdr layouts and mods (`main`, `sheet-*`, `files`, `changes`, `frame/`) untouched so Herdr updates and restarts never overwrite your setup.
 
 ## Built from

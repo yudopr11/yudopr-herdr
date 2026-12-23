@@ -1,4 +1,4 @@
-// Floating context menu, prompt (new file / rename), and delete confirmation for Herdr's Files explorer.
+// Floating context menu, prompt (new file / new folder / rename), and delete confirmation for Herdr's Files explorer.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, theme } from "herdr";
@@ -14,7 +14,7 @@ export default class FilesMenu extends View {
     this.input = null;
     this.handle = cx.focus_handle();
     const p = props() ?? {};
-    if (p.mode === "new-file" || p.mode === "rename") {
+    if (p.mode === "new-file" || p.mode === "new-folder" || p.mode === "rename") {
       this.startPrompt(p.mode, p.value ?? "", cx);
     } else {
       this.handle.focus();
@@ -25,7 +25,8 @@ export default class FilesMenu extends View {
     this.promptMode = mode;
     this.text = initialValue;
     this.input?.release?.();
-    this.input = InputState.new({ value: initialValue, placeholder: mode === "new-file" ? "filename.ext" : "New name" });
+    const placeholders = { "new-file": "filename.ext", "new-folder": "folder-name", rename: "New name" };
+    this.input = InputState.new({ value: initialValue, placeholder: placeholders[mode] ?? "Name" });
     if (initialValue) {
       const dot = mode === "rename" ? initialValue.lastIndexOf(".") : -1;
       const end = dot > 0 ? dot : initialValue.length;
@@ -44,7 +45,8 @@ export default class FilesMenu extends View {
     const p = props() ?? {};
     const data = this.payload();
     const mode = this.promptMode ?? p.mode;
-    const fn = mode === "new-file" ? data?.onNewFile : data?.onRename;
+    const handlers = { "new-file": data?.onNewFile, "new-folder": data?.onNewFolder, rename: data?.onRename };
+    const fn = handlers[mode];
     if (p.token) bus.delete(p.token);
     if (p.overlay) closeOverlay(p.overlay);
     if (fn) fn(trimmed);
@@ -64,7 +66,10 @@ export default class FilesMenu extends View {
   menuItems(data) {
     if (!data) return [];
     if (data.empty) {
-      return [{ id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) }];
+      return [
+        { id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) },
+        { id: "new-folder", label: "New Folder", keepOpen: true, run: actionCx => this.startPrompt("new-folder", "", actionCx) },
+      ];
     }
     const items = [];
     const isFile = Boolean(data.single && !data.single.dir);
@@ -78,6 +83,7 @@ export default class FilesMenu extends View {
     }
     if (!isFile) {
       items.push({ id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) });
+      items.push({ id: "new-folder", label: "New Folder", keepOpen: true, run: actionCx => this.startPrompt("new-folder", "", actionCx) });
     }
     if (data.single) {
       const base = data.single.path.includes("/") ? data.single.path.slice(data.single.path.lastIndexOf("/") + 1) : data.single.path;
@@ -228,10 +234,13 @@ export default class FilesMenu extends View {
   renderPrompt() {
     const t = theme();
     const p = props() ?? {};
-    const isDialog = p.mode === "new-file" || p.mode === "rename";
-    const isNew = this.promptMode === "new-file";
-    const title = isNew ? "New File" : "Rename";
-    const actionLabel = isNew ? "Create" : "Rename";
+    const isDialog = p.mode === "new-file" || p.mode === "new-folder" || p.mode === "rename";
+    const meta = {
+      "new-file": { title: "New File", actionLabel: "Create" },
+      "new-folder": { title: "New Folder", actionLabel: "Create" },
+      rename: { title: "Rename", actionLabel: "Rename" },
+    };
+    const { title, actionLabel } = meta[this.promptMode ?? p.mode] ?? meta.rename;
     const btn = (id, label, bg, fg, onClick) =>
       h_flex().id(id).h(30).px(12).items_center().rounded(0).border_1().border_color(id === "pm-cancel" ? t.border : bg).bg(bg).text_color(fg).cursor_pointer().hover(s => s.opacity(0.88)).on_click(onClick).child(label);
 
@@ -260,7 +269,7 @@ export default class FilesMenu extends View {
 
   render() {
     const p = props() ?? {};
-    if (this.promptMode || p.mode === "new-file" || p.mode === "rename") return this.renderPrompt();
+    if (this.promptMode || p.mode === "new-file" || p.mode === "new-folder" || p.mode === "rename") return this.renderPrompt();
     return (p.mode === "confirm-delete" || this.confirming) ? this.renderConfirmDelete() : this.renderMenu();
   }
 }

@@ -24,9 +24,9 @@ See [RECIPE.md](RECIPE.md) for the full layout specification, behavior, and veri
 
 ### Mods
 
-- `mods/files-edited/` — Enhanced persistent file explorer (git branch indicator, git-status color coding & folder dots, New File, Rename `F2`, Copy Path, Delete confirm, Markdown Edit/Preview toggle, inline local file editor with `Ctrl+S`/`Cmd+S`, sharp monochrome UI).
-- `mods/files-menu/` — Floating context menu, prompt (New File / Rename), and delete confirmation overlay for `files-edited`.
-- `mods/yudopr-changes/` — Cloned `changes` mod with sharp `0px` corners and `1px` borders.
+- `mods/files-edited/` — Enhanced persistent file explorer (git branch indicator & switcher, git-status color coding & folder dots, New File / New Folder, Rename `F2`, Copy Path, Delete confirm, empty-space right-click, `Ctrl+F` repo-wide quick filter, Windows-style marquee drag selection, auto-refreshing text/Markdown/image previews, Markdown Edit/Preview toggle, inline local file editor with `Ctrl+S`/`Cmd+S`, sharp monochrome UI).
+- `mods/files-menu/` — Floating context menu, prompt (New File / New Folder / Rename), and delete confirmation overlay (Recycle Bin on local Windows, permanent-delete warning on WSL/remote) for `files-edited`.
+- `mods/yudopr-changes/` — Cloned `changes` mod with sharp `0px` corners, `1px` borders, Stage/Unstage per file & bulk (`+ All` / `− All`), two-click Discard, `Fetch` / `Pull` / `Push` with ahead/behind counts, `Stash` / `Pop`, manual refresh, and a `History` view for the last 20 commits.
 - `mods/yudopr-pane/` — Cloned `sheet-pane` mod with sharp `0px` corners and `1px` borders.
 - `mods/yudopr-side/` — Cloned `sheet-side` mod with sharp `0px` corners and `1px` borders.
 - `mods/yudopr-tabs/` — Cloned `sheet-tabs` mod with square tabs, no curved SVG connectors, and `35px` `+` button.

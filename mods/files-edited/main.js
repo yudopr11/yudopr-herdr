@@ -1,6 +1,6 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, TextView, Input, InputState, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, openOverlay, notify, appHome } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
@@ -167,11 +167,22 @@ export default class Files extends View {
     this.branchMenu = false; this.branches = []; this.branchLoading = false; this.branchError = null;
     this.selected = new Set(); this.anchor = null; this.cursor = null; this.visiblePaths = []; this.visibleEntries = new Map();
     this.dragActive = false; this.dragStart = null; this.dragMoved = false;
+    this.marqueeStart = null; this.marqueeCurrent = null; this.rowClickedThisPress = false;
     this.handle = cx.focus_handle();
     this.deleting = false;
     this.notice = null;
     this.noticeDirty = false;
     this.pendingVisit = false;
+    this.filterOpen = false;
+    this.filterText = "";
+    this.repoFiles = null;
+    this.repoFilesLoading = false;
+    this.treeScroll = ScrollHandle.new();
+    this.filterInput = InputState.new({ placeholder: "Filter files…" });
+    this.filterInput.on("change", (_e, innerCx) => {
+      this.filterText = this.filterInput.value();
+      innerCx.notify();
+    });
     this.refresh(cx);
     cx.timer.every(100, cx => this.flushPending(cx));
     cx.timer.every(500, cx => this.refreshIfDue(cx));
@@ -209,6 +220,7 @@ export default class Files extends View {
   runPendingAction(action, cx) {
     const map = {
       "new-file": () => this.createNewFile(action.dir, action.name, cx),
+      "new-folder": () => this.createNewFolder(action.dir, action.name, cx),
       "rename": () => this.renameItem(action.path, action.name, cx),
       "open": () => this.show(action.path, cx),
       "toggle": () => this.toggle(action.path, cx),
@@ -297,6 +309,8 @@ export default class Files extends View {
     this.branches = [];
     this.branchLoading = false;
     this.branchError = null;
+    this.repoFiles = null;
+    this.repoFilesLoading = false;
     this.selected = new Set();
     this.anchor = null;
     this.cursor = null;
@@ -671,6 +685,45 @@ export default class Files extends View {
     });
   }
 
+  async execCreateFolder(full, on) {
+    const runPs = () => {
+      const q = psQuote(psPath(full));
+      const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${q}') { throw 'Already exists' }; New-Item -ItemType Directory -Path '${q}' | Out-Null`;
+      return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+    };
+    if (this.isWindowsLocal()) return runPs();
+    try {
+      return await exec("sh", ["-c", 'if [ -e "$1" ] || [ -L "$1" ]; then echo "Already exists" >&2; exit 1; fi; mkdir -p -- "$1"', "files-mkdir", full], { on });
+    } catch (e) {
+      if (on && isMissingSh(e)) return runPs();
+      throw e;
+    }
+  }
+
+  async createNewFolder(parentDir, name, cx) {
+    const rel = parentDir ? `${parentDir}/${name}` : name;
+    const full = this.absPath(rel);
+    const context = this.context, on = this.on;
+    cx.spawn(async cx => {
+      try {
+        const r = await this.execCreateFolder(full, on);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Create folder failed").trim());
+        if (parentDir) this.folders.add(parentDir);
+        this.folders.add(rel);
+        this.selected = new Set([rel]);
+        this.anchor = rel;
+        this.cursor = rel;
+        if (context) { context.catchUp = true; context.dirtyAt = Date.now() + 1; }
+        this.showNotice(`Created ${name}/`, "success", 1500);
+        this.refresh(cx);
+      } catch (e) {
+        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
   async execRename(fullOld, fullNew, newName, on) {
     const runPs = () => {
       const qOld = psQuote(psPath(fullOld));
@@ -724,6 +777,45 @@ export default class Files extends View {
     });
   }
 
+  loadRepoFiles(cx) {
+    if (this.repoFiles || this.repoFilesLoading || !this.repoRoot) return;
+    const context = this.context, root = this.repoRoot, on = this.on;
+    this.repoFilesLoading = true;
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], { cwd: root, on });
+        if (!this.current(context) || r.code !== 0) return;
+        this.repoFiles = r.stdout.split("\0").filter(Boolean);
+      } catch {
+        // Leave null so tree filtering still works cleanly.
+      } finally {
+        if (this.context === context) this.repoFilesLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  openFilter(cx) {
+    this.filterOpen = true;
+    this.loadRepoFiles(cx);
+    this.filterInput.focus();
+    cx.timer.after(40, () => this.filterInput?.focus());
+    cx.notify();
+  }
+
+  closeFilter(cx) {
+    this.filterOpen = false;
+    this.filterText = "";
+    this.filterInput.set_value("");
+    this.handle.focus();
+    cx.notify();
+  }
+
+  toggleFilter(cx) {
+    if (this.filterOpen) this.closeFilter(cx);
+    else this.openFilter(cx);
+  }
+
   handleKeyDown(e, cx) {
     const mod = e.modifiers ?? {};
     const cmd = Boolean(mod.control || mod.platform);
@@ -733,9 +825,10 @@ export default class Files extends View {
       up: () => { this.moveCursor(-1, shift, cx); return true; },
       a: () => cmd ? this.selectAllVisible(cx) : false,
       c: () => (cmd && this.selected.size) ? (this.copySelectedPaths(false, cx), true) : false,
+      f: () => cmd ? (this.toggleFilter(cx), true) : false,
       f2: () => this.selected.size === 1 ? (this.openRenameDialog(), true) : false,
       delete: () => this.selected.size ? (this.openDeleteDialog(cx), true) : false,
-      escape: () => this.clearFocusSelection(cx),
+      escape: () => this.filterOpen ? (this.closeFilter(cx), true) : this.clearFocusSelection(cx),
       enter: () => this.handleEnterKey(cx),
       right: () => this.handleRightKey(cx),
       left: () => this.handleLeftKey(cx),
@@ -803,6 +896,7 @@ export default class Files extends View {
       onOpen: () => { this.pendingAction = { kind: "open", path }; },
       onToggle: () => { this.pendingAction = { kind: "toggle", path }; },
       onNewFile: name => { this.pendingAction = { kind: "new-file", dir: parentDir, name }; },
+      onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: parentDir, name }; },
       onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName }; },
       onCopy: (relative, actionCx) => this.copySelectedPaths(relative, actionCx),
       onDelete: () => this.queueDelete(items),
@@ -824,6 +918,7 @@ export default class Files extends View {
       empty: true,
       single: null,
       onNewFile: name => { this.pendingAction = { kind: "new-file", dir: "", name }; },
+      onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: "", name }; },
     });
     const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
     openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
@@ -1200,7 +1295,7 @@ export default class Files extends View {
     return div().text_size(11).text_color(tint).child(MARK_LABEL[mark] ?? mark);
   }
 
-  renderRow(path, entry, depth, t) {
+  renderRow(path, entry, depth, t, prevSelected = false, nextSelected = false) {
     const open = this.folders.has(path);
     const full = normPath(under(this.root, path));
     const mark = entry.dir ? this.dirMarks[full] : this.marks[full];
@@ -1211,13 +1306,17 @@ export default class Files extends View {
       ? svg(`mods/files-edited/chevron-${chevronIcon}.svg`).size(12).flex_none().text_color(t.dim)
       : div().w(12).flex_none();
     const badge = this.renderRowBadge(entry, mark, tint);
+    const rectBorder = this.dragActive && this.dragMoved ? t.accent : t.border;
     return h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(0).cursor_pointer()
-      .when(selected, el => el.bg(t.hover).border_1().border_color(t.border))
+      .when(selected, el => el.bg(t.selected).border_l(1).border_r(1).border_color(rectBorder)
+        .when(!prevSelected, row => row.border_t(1))
+        .when(!nextSelected, row => row.border_b(1)))
       .when(!selected, el => el.hover(s => s.bg(t.hover)))
       .on_mouse_down("left", (_e, cx) => {
         this.dragActive = true;
         this.dragStart = path;
         this.dragMoved = false;
+        this.rowClickedThisPress = true;
         this.handle.focus();
         cx.notify();
       })
@@ -1239,17 +1338,52 @@ export default class Files extends View {
       .when(Boolean(badge), el => el.child(badge));
   }
 
-  rows(prefix, depth, out, t) {
+  matchesFilter(prefix, entry, query) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (path.toLowerCase().includes(query)) return true;
+    if (!entry.dir) return false;
+    return (this.entries.get(path) ?? []).some(child => this.matchesFilter(path, child, query));
+  }
+
+  collectVisibleRows(prefix, depth, out, query = "") {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
+      if (query && !this.matchesFilter(prefix, entry, query)) continue;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       this.visiblePaths.push(path);
       this.visibleEntries.set(path, entry);
-      out.push(this.renderRow(path, entry, depth, t));
-      if (entry.dir && this.folders.has(path)) this.rows(path, depth + 1, out, t);
+      out.push({ path, entry, depth });
+      const expand = entry.dir && (this.folders.has(path) || Boolean(query && this.entries.has(path)));
+      if (expand) this.collectVisibleRows(path, depth + 1, out, query);
     }
     return out;
+  }
+
+  rows(prefix, depth, out, t, query = "") {
+    const items = this.collectVisibleRows(prefix, depth, [], query);
+    for (let i = 0; i < items.length; i++) {
+      const { path, entry, depth: rowDepth } = items[i];
+      const prevSelected = i > 0 && this.selected.has(items[i - 1].path);
+      const nextSelected = i + 1 < items.length && this.selected.has(items[i + 1].path);
+      out.push(this.renderRow(path, entry, rowDepth, t, prevSelected, nextSelected));
+    }
+    return out;
+  }
+
+  renderFilterBar(t) {
+    return h_flex().flex_none().px(8).py(5).gap(6).items_center().border_b(1).border_color(t.border).bg(t.raised)
+      .on_key_down((e, cx) => {
+        const mod = e.modifiers ?? {};
+        if (e.key === "escape" || (e.key === "f" && (mod.control || mod.platform))) {
+          this.closeFilter(cx);
+          cx.stop_propagation();
+        }
+      })
+      .child(Input.new(this.filterInput).flex_1().min_w(0).h(24).px(6).rounded(0).border_1().border_color(t.border).bg(t.background).text_size(11.5).text_color(t.foreground))
+      .child(div().id("files-filter-close").px(5).h(24).flex().items_center().cursor_pointer().text_size(11).text_color(t.dim).hover(s => s.text_color(t.foreground))
+        .on_click((_e, cx) => this.closeFilter(cx))
+        .child("×"));
   }
 
   emptyStateText() {
@@ -1292,11 +1426,17 @@ export default class Files extends View {
 
   renderHeaderActions(t) {
     if (!this.file) {
-      if (!this.branch) return [];
-      return [h_flex().id("files-branch-btn").min_w(0).gap(4).px(6).h(18).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
-        .on_click((_e, cx) => this.toggleBranchMenu(cx))
-        .child(svg("mods/files-edited/git-branch.svg").size(11).flex_none().text_color(t.dim))
-        .child(div().min_w(0).truncate().child(this.branch))];
+      const items = [];
+      if (this.branch) {
+        items.push(h_flex().id("files-branch-btn").min_w(0).gap(4).px(6).h(18).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+          .on_click((_e, cx) => this.toggleBranchMenu(cx))
+          .child(svg("mods/files-edited/git-branch.svg").size(11).flex_none().text_color(t.dim))
+          .child(div().min_w(0).truncate().child(this.branch)));
+      }
+      items.push(h_flex().id("files-filter-btn").px(5).h(18).flex_none().items_center().rounded(0).border_1().border_color(this.filterOpen ? t.accent : t.border).bg(this.filterOpen ? t.solid : t.raised).cursor_pointer().text_size(10.5).text_color(this.filterOpen ? t.solid_foreground : t.muted).hover(s => s.text_color(this.filterOpen ? t.solid_foreground : t.foreground))
+        .on_click((_e, cx) => this.filterOpen ? this.closeFilter(cx) : this.openFilter(cx))
+        .child("Find"));
+      return items;
     }
     const items = [];
     if (this.mdText !== null) items.push(this.renderMdToggle(t));
@@ -1358,6 +1498,131 @@ export default class Files extends View {
     return div().p(12).text_color(t.dim).child(this.fileError || "Loading file…");
   }
 
+  handleTreeMouseDown(e, cx) {
+    if (!e.local_position) return;
+    if (!this.rowClickedThisPress && !e.modifiers?.control && !e.modifiers?.platform && !e.modifiers?.shift) {
+      this.selected = new Set();
+      this.anchor = null;
+      this.cursor = null;
+    }
+    this.rowClickedThisPress = false;
+    this.dragActive = true;
+    this.dragMoved = false;
+    this.marqueeStart = { x: e.local_position.x, y: e.local_position.y };
+    this.marqueeCurrent = { x: e.local_position.x, y: e.local_position.y };
+    this.handle.focus();
+    cx.notify();
+  }
+
+  selectMarqueeRows(top, bottom) {
+    const pad = 6, rowH = 28;
+    const count = this.visiblePaths.length;
+    if (!count) return;
+    const zoom = settings().zoom || 1;
+    const scrollY = this.treeScroll?.offset?.().y ?? 0;
+    const adjTop = top / zoom + scrollY;
+    const adjBottom = bottom / zoom + scrollY;
+    const startIdx = Math.max(0, Math.floor((adjTop - pad) / rowH));
+    const endIdx = Math.min(count - 1, Math.floor((adjBottom - pad) / rowH));
+    const next = new Set();
+    if (adjBottom >= pad && adjTop <= pad + count * rowH) {
+      for (let i = startIdx; i <= endIdx; i++) {
+        next.add(this.visiblePaths[i]);
+      }
+    }
+    this.selected = next;
+    if (next.size) {
+      const first = this.visiblePaths[startIdx];
+      const last = this.visiblePaths[endIdx];
+      this.anchor = first;
+      this.cursor = last;
+    }
+  }
+
+  handleTreeMouseMove(e, cx) {
+    if (!this.dragActive || !this.marqueeStart || !e.local_position) return;
+    const x = e.local_position.x, y = e.local_position.y;
+    const dx = x - this.marqueeStart.x, dy = y - this.marqueeStart.y;
+    if (!this.dragMoved && Math.hypot(dx, dy) < 4) return;
+    this.dragMoved = true;
+    this.marqueeCurrent = { x, y };
+    const top = Math.max(0, Math.min(this.marqueeStart.y, y));
+    const bottom = Math.max(0, Math.max(this.marqueeStart.y, y));
+    this.selectMarqueeRows(top, bottom);
+    cx.notify();
+  }
+
+  endDrag(cx) {
+    const hadMarquee = Boolean(this.marqueeStart || this.marqueeCurrent);
+    this.dragActive = false;
+    this.rowClickedThisPress = false;
+    this.marqueeStart = null;
+    this.marqueeCurrent = null;
+    if (hadMarquee) cx.notify();
+  }
+
+  renderMarquee(t) {
+    if (!this.dragActive || !this.dragMoved || !this.marqueeStart || !this.marqueeCurrent) return null;
+    const left = Math.max(0, Math.min(this.marqueeStart.x, this.marqueeCurrent.x));
+    const top = Math.max(0, Math.min(this.marqueeStart.y, this.marqueeCurrent.y));
+    const width = Math.abs(this.marqueeCurrent.x - this.marqueeStart.x);
+    const height = Math.abs(this.marqueeCurrent.y - this.marqueeStart.y);
+    return div()
+      .absolute()
+      .left(left)
+      .top(top)
+      .w(width)
+      .h(height)
+      .rounded(0)
+      .border_1()
+      .border_color(t.accent)
+      .bg(t.accent + "22");
+  }
+
+  renderRepoMatches(query, t) {
+    if (!query || !this.repoFiles?.length) return [];
+    const shown = new Set(this.visiblePaths);
+    const hits = [];
+    for (const rel of this.repoFiles) {
+      if (shown.has(rel)) continue;
+      if (!rel.toLowerCase().includes(query)) continue;
+      hits.push(rel);
+      if (hits.length >= 100) break;
+    }
+    if (!hits.length) return [];
+    const header = div().px(8).pt(10).pb(4).text_size(10.5).text_color(t.dim).child("More in repo");
+    const rows = hits.map(rel => {
+      const slash = rel.lastIndexOf("/");
+      const dir = slash >= 0 ? rel.slice(0, slash + 1) : "";
+      const name = slash >= 0 ? rel.slice(slash + 1) : rel;
+      return h_flex().id(`repo-hit-${rel}`).h(26).flex_none().px(8).gap(6).items_center().rounded(0).cursor_pointer()
+        .hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => this.show(rel, cx))
+        .child(svg("mods/files-edited/file.svg").size(13).flex_none().text_color(t.muted))
+        .child(h_flex().flex_1().min_w(0).text_size(12)
+          .when(Boolean(dir), el => el.child(div().text_color(t.dim).truncate().child(dir)))
+          .child(div().min_w(0).truncate().text_color(t.foreground).child(name)));
+    });
+    return [header, ...rows];
+  }
+
+  renderTree(treeRows, repoMatches, noFilterMatches, t) {
+    const marquee = this.renderMarquee(t);
+    return div().id("files-tree-wrap").relative().flex_1().min_h(0).overflow_hidden()
+      .on_mouse_down("left", (e, cx) => this.handleTreeMouseDown(e, cx))
+      .on_window_mouse_move((e, cx) => this.handleTreeMouseMove(e, cx))
+      .child(v_flex().id("files-tree").size_full().min_h(0).track_focus(this.handle)
+        .track_scroll(this.treeScroll)
+        .on_key_down((e, cx) => this.handleKeyDown(e, cx))
+        .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.handleEmptyRightClick(e, cx); })
+        .overflow_y_scrollbar().p(6).children(treeRows)
+        .children(repoMatches)
+        .when(noFilterMatches, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(`No matches for "${this.filterText.trim()}"`)))
+        .when(!noFilterMatches && !repoMatches.length && (Boolean(this.error) || !this.entries.get("")?.length), el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.emptyStateText())))
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))))
+      .when(Boolean(marquee), el => el.child(marquee));
+  }
+
   render(_cx) {
     if (key() !== this.context?.key) this.pendingVisit = true;
     const t = theme();
@@ -1365,15 +1630,17 @@ export default class Files extends View {
     const bare = props()?.bare === true;
     this.visiblePaths = [];
     this.visibleEntries = new Map();
-    const treeRows = !this.file ? this.rows("", 0, [], t) : [];
+    const query = this.filterOpen ? this.filterText.trim().toLowerCase() : "";
+    const treeRows = !this.file ? this.rows("", 0, [], t, query) : [];
+    const repoMatches = !this.file ? this.renderRepoMatches(query, t) : [];
+    const noFilterMatches = Boolean(query && !treeRows.length && !repoMatches.length && !this.error && this.entries.get("")?.length);
     return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .on_window_mouse_up("left", () => { this.dragActive = false; })
+      .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .when(!bare, el => el.rounded(0).bg(t.background).border_1().border_color(t.border))
       .child(this.renderHeader(t, bare))
+      .when(!this.file && this.filterOpen, el => el.child(this.renderFilterBar(t)))
       .when(!this.file && this.branchMenu, el => el.child(this.renderBranchMenu(t)))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").track_focus(this.handle).on_key_down((e, cx) => this.handleKeyDown(e, cx)).on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.handleEmptyRightClick(e, cx); }).flex_1().min_h(0).overflow_y_scrollbar().p(6).children(treeRows)
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.emptyStateText())))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
+      .when(!this.file, el => el.child(this.renderTree(treeRows, repoMatches, noFilterMatches, t)))
       .when(Boolean(this.file), el => el.child(this.renderPreview(font, t)))
       .when(Boolean(this.notice), el => el.child(h_flex().id("files-notice").h(26).flex_none().px(10).gap(6).items_center().border_t(1).border_color(t.border).bg(t.popover).text_size(11.5)
         .child(div().size(6).rounded(3).flex_none().bg(this.notice.level === "error" ? t.ansi1 : t.ansi2))
