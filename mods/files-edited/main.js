@@ -811,6 +811,24 @@ export default class Files extends View {
     openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
   }
 
+  handleEmptyRightClick(event, cx) {
+    this.handle.focus();
+    this.selected = new Set();
+    this.anchor = null;
+    this.cursor = null;
+    this.branchMenu = false;
+    cx.notify();
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    menuBus.set(token, {
+      count: 0,
+      empty: true,
+      single: null,
+      onNewFile: name => { this.pendingAction = { kind: "new-file", dir: "", name }; },
+    });
+    const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
+    openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
+  }
+
   copySelectedPaths(relative, cx) {
     const items = this.selectedList();
     if (!items.length) return;
@@ -1353,7 +1371,7 @@ export default class Files extends View {
       .when(!bare, el => el.rounded(0).bg(t.background).border_1().border_color(t.border))
       .child(this.renderHeader(t, bare))
       .when(!this.file && this.branchMenu, el => el.child(this.renderBranchMenu(t)))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").track_focus(this.handle).on_key_down((e, cx) => this.handleKeyDown(e, cx)).flex_1().min_h(0).overflow_y_scrollbar().p(6).children(treeRows)
+      .when(!this.file, el => el.child(v_flex().id("files-tree").track_focus(this.handle).on_key_down((e, cx) => this.handleKeyDown(e, cx)).on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.handleEmptyRightClick(e, cx); }).flex_1().min_h(0).overflow_y_scrollbar().p(6).children(treeRows)
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.emptyStateText())))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.renderPreview(font, t)))

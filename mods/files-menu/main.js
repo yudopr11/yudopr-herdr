@@ -63,16 +63,22 @@ export default class FilesMenu extends View {
 
   menuItems(data) {
     if (!data) return [];
+    if (data.empty) {
+      return [{ id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) }];
+    }
     const items = [];
+    const isFile = Boolean(data.single && !data.single.dir);
     if (data.single) {
       if (data.single.dir) {
         items.push({ id: "toggle", label: data.single.open ? "Collapse" : "Expand", run: actionCx => data.onToggle(actionCx) });
       } else {
-        items.push({ id: "open", label: "Open", run: actionCx => data.onOpen(actionCx) });
+        items.push({ id: "open", label: "Edit File", run: actionCx => data.onOpen(actionCx) });
       }
       items.push({ sep: true });
     }
-    items.push({ id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) });
+    if (!isFile) {
+      items.push({ id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) });
+    }
     if (data.single) {
       const base = data.single.path.includes("/") ? data.single.path.slice(data.single.path.lastIndexOf("/") + 1) : data.single.path;
       items.push({ id: "rename", label: "Rename", keepOpen: true, run: actionCx => this.startPrompt("rename", base, actionCx) });
