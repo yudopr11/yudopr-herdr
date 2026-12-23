@@ -1,0 +1,7 @@
+gpui-kit.d.ts
+herdr.d.ts
+.preview/
+.state/
+Thumbs.db
+desktop.ini
+*.log

@@ -1,0 +1,1217 @@
+// A lazy file browser for the focused pane's folder, with bounded read-only previews.
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
+import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, openOverlay, notify, appHome } from "herdr";
+
+// The panels share data in one VM, but their host tasks belong to separate copies.
+const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+const menuBus = globalThis[Symbol.for("herdr.filesMenu.v1")] ??= new Map();
+
+function pruneScans(now) {
+  for (const [key, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  }
+}
+
+function canReuseScan(scan, after, urgent) {
+  if (scan?.status?.code !== 0 || Date.now() >= scan.pollAt) return false;
+  return scan.started >= after || (!urgent && Date.now() < scan.watchAt);
+}
+
+function shouldStartScan(scan, { after, visiting, urgent }) {
+  if (canReuseScan(scan, after, urgent)) return false;
+  const pending = scan && !scan.pollAt && !scan.task.is_done();
+  if (!pending) return true;
+  return Boolean(visiting && scan.started !== undefined && scan.started < after);
+}
+
+function startRepoScan(repo, root, on, allowInactive, cx) {
+  const next = {};
+  next.task = cx.spawn(async cx => {
+    await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
+    if (!allowInactive && window()?.active === false) return;
+    next.started = Date.now();
+    try {
+      next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
+    } catch (error) {
+      next.error = error;
+    } finally {
+      const finished = Date.now(), duration = finished - next.started;
+      const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+      next.watchAt = finished + delay;
+      next.pollAt = finished + Math.max(10000, delay);
+      if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+    }
+  });
+  scans.set(repo, next);
+  return next;
+}
+
+async function repoStatus(root, on, opts, cx, current) {
+  const repo = JSON.stringify([on, root]);
+  pruneScans(Date.now());
+  while (current()) {
+    let scan = scans.get(repo);
+    if (shouldStartScan(scan, opts)) {
+      if (!opts.allowInactive && window()?.active === false) return null;
+      scan = startRepoScan(repo, root, on, opts.allowInactive, cx);
+    }
+    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
+    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    if (!current()) return null;
+    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
+    return scan;
+  }
+  return null;
+}
+
+function location() {
+  const space = spaces().find(s => s.active), f = focused();
+  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  let on = space?.machine ?? null;
+  if (f?.pane === null) {
+    on = f.terminal?.includes("/") ? f.terminal.split("/")[0] : null;
+  }
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
+}
+const key = () => JSON.stringify(location());
+const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+const normPath = p => p.replaceAll("\\", "/").replace(/\/+$/, "").replace(/^([A-Z]):\//, (_m, d) => `${d.toLowerCase()}:/`);
+
+const markForEntry = xy => {
+  if (xy === "??") return "U";
+  if (xy.includes("U") || xy === "AA" || xy === "DD") return "C";
+  if (xy.includes("D")) return "D";
+  if (xy[0] === "A") return "A";
+  if (xy[0] === "M" && xy[1] === " ") return "S";
+  return "M";
+};
+
+const MARK_LABEL = { U: "U", A: "A", S: "M", M: "M", D: "D", C: "C" };
+const MARK_PRIORITY = { U: 1, A: 2, S: 3, M: 4, D: 5, C: 6 };
+
+const markColor = (mark, t) => {
+  if (mark === "U") return t.ansi2;
+  if (mark === "A") return t.ansi6;
+  if (mark === "S") return t.ansi4;
+  if (mark === "D" || mark === "C") return t.ansi1;
+  return t.ansi3;
+};
+
+function buildGitMarks(root, stdout) {
+  const marks = {};
+  const dirMarks = {};
+  const normRoot = normPath(root);
+  const entries = stdout.split("\0").filter(Boolean).slice(0, TOTAL);
+  for (const entry of entries) {
+    const rel = entry.slice(3).replaceAll("\\", "/");
+    const mark = markForEntry(entry.slice(0, 2));
+    marks[normPath(under(normRoot, rel))] = mark;
+    const prio = MARK_PRIORITY[mark] ?? 0;
+    const parts = rel.split("/");
+    let cur = normRoot;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = `${cur}/${parts[i]}`;
+      const existing = dirMarks[cur];
+      if (!existing || prio > (MARK_PRIORITY[existing] ?? 0)) dirMarks[cur] = mark;
+    }
+  }
+  return { marks, dirMarks };
+}
+
+const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|svg|avif|tiff?)$/i;
+const formatBytes = bytes => {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
+const psQuote = s => s.replace(/['‘’‚‛]/g, "$&$&");
+const PER_FOLDER = 500, TOTAL = 5000;
+
+async function windowsDirectory(path, on) {
+  // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
+  // Links keep directory attributes even when dangling; check their target.
+  // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+  // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
+  const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) try { @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { $_.Name -ne '.git' -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.LinkType -ne 'Junction')) } | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } catch [System.UnauthorizedAccessException] { '[]' } } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  let result = [];
+  try { result = JSON.parse(r.stdout || "[]"); }
+  catch { return []; }
+  return Array.isArray(result) ? result : [result];
+}
+
+async function directory(path, on) {
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory(path, on);
+  const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
+  let r;
+  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
+  catch (e) {
+    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory(path, on);
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  const fields = r.stdout.split("\0"), out = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
+  return out;
+}
+
+export default class Files extends View {
+  init(_props, cx) {
+    this.saved = new Map();
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.branch = null;
+    this.branchMenu = false; this.branches = []; this.branchLoading = false; this.branchError = null;
+    this.selected = new Set(); this.anchor = null; this.cursor = null; this.visiblePaths = []; this.visibleEntries = new Map();
+    this.dragActive = false; this.dragStart = null; this.dragMoved = false;
+    this.handle = cx.focus_handle();
+    this.deleting = false;
+    this.notice = null;
+    this.noticeDirty = false;
+    this.pendingVisit = false;
+    this.refresh(cx);
+    cx.timer.every(100, cx => this.flushPending(cx));
+    cx.timer.every(500, cx => this.refreshIfDue(cx));
+  }
+
+  flushPending(cx) {
+    if (this.pendingVisit || key() !== this.context?.key) {
+      this.pendingVisit = false;
+      this.refresh(cx);
+      return true;
+    }
+    if (this.notice && Date.now() >= this.notice.until) {
+      this.notice = null;
+      this.noticeDirty = false;
+      cx.notify();
+    } else if (this.noticeDirty) {
+      this.noticeDirty = false;
+      cx.notify();
+    }
+    if (this.pendingAction && !this.deleting) {
+      const action = this.pendingAction;
+      this.pendingAction = null;
+      this.runPendingAction(action, cx);
+      return true;
+    }
+    if (this.pendingDelete && !this.deleting) {
+      const items = this.pendingDelete;
+      this.pendingDelete = null;
+      this.deleteSelected(items, cx);
+      return true;
+    }
+    return false;
+  }
+
+  runPendingAction(action, cx) {
+    const map = {
+      "new-file": () => this.createNewFile(action.dir, action.name, cx),
+      "rename": () => this.renameItem(action.path, action.name, cx),
+      "open": () => this.show(action.path, cx),
+      "toggle": () => this.toggle(action.path, cx),
+    };
+    map[action.kind]?.();
+  }
+
+  showNotice(text, level = "success", durationMs = 1500) {
+    this.notice = { text, level, until: Date.now() + durationMs };
+    this.noticeDirty = true;
+  }
+
+  refreshIfDue(cx) {
+    if (this.flushPending(cx)) return;
+    const active = window()?.active !== false, context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
+    if (!active || this.loading) return;
+    const now = Date.now();
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
+  }
+
+  watch(root, context, cx) {
+    if (context.on || context.watch?.root === root) return;
+    context.watch?.pending?.cancel();
+    const watch = { root };
+    context.watch = watch;
+    cx.spawn(async cx => {
+      try {
+        while (this.context === context && context.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && context.watch === watch && this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
+        }
+      } catch {
+        if (context.watch === watch) context.watch = null;
+      }
+    });
+  }
+
+  current(context) {
+    return this.context === context && key() === context.key;
+  }
+
+  async loadFolder(path, context) {
+    const { on, cwd: root } = context;
+    let entries;
+    try {
+      entries = await directory(path ? under(root, path) : root, on);
+    } catch (e) {
+      if (path) {
+        this.folders.delete(path);
+        this.entries.delete(path);
+        notify({ title: "Cannot open folder", body: String(e.message || e).split(/\r?\n/)[0], level: "warning", timeout: 3000 });
+        return;
+      }
+      throw e;
+    }
+    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
+    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+  }
+
+  resetForVisit(next, cwd, on, cx) {
+    if (this.context) {
+      this.saved.set(this.context.key, { folders: this.folders, file: this.file });
+      this.context.watch?.pending?.cancel();
+    }
+    const saved = this.saved.get(next);
+    this.context = { key: next, cwd, on, dirtyAt: 0 };
+    this.root = cwd;
+    this.on = on;
+    this.entries = new Map();
+    this.folders = new Set(saved?.folders);
+    this.pending = new Set();
+    this.marks = {};
+    this.dirMarks = {};
+    this.branch = null;
+    this.branchMenu = false;
+    this.branches = [];
+    this.branchLoading = false;
+    this.branchError = null;
+    this.selected = new Set();
+    this.anchor = null;
+    this.cursor = null;
+    this.visiblePaths = [];
+    this.visibleEntries = new Map();
+    this.dragActive = false;
+    this.dragStart = null;
+    this.dragMoved = false;
+    this.deleting = false;
+    this.show(null);
+    this.error = null;
+    this.limited = false;
+    this.loading = false;
+    if (saved?.file) this.show(saved.file, cx);
+  }
+
+  async fetchBranch(root, on) {
+    const flags = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
+    const headRes = await exec("git", [...flags, "branch", "--show-current"], { cwd: root, on }).catch(() => null);
+    if (headRes?.code !== 0) return null;
+    const named = headRes.stdout.trim();
+    if (named) return named;
+    const shaRes = await exec("git", [...flags, "rev-parse", "--short", "HEAD"], { cwd: root, on }).catch(() => null);
+    if (shaRes?.code === 0 && shaRes.stdout.trim()) return `@${shaRes.stdout.trim()}`;
+    return null;
+  }
+
+  async loadGitState(cwd, on, request, context, dirtyAtListing, cx) {
+    let root = context.repoRoot;
+    if (root === undefined) {
+      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+      if (!this.current(context)) return null;
+      root = top?.code === 0 ? top.stdout.trim() : null;
+      context.repoRoot = root;
+    }
+    if (!root) {
+      context.watchAt = Date.now();
+      return { marks: {}, dirMarks: {}, branch: null, repoRoot: null, covered: dirtyAtListing };
+    }
+    const [branch, scan] = await Promise.all([
+      this.fetchBranch(root, on),
+      repoStatus(root, on, request, cx, () => this.context === context),
+    ]);
+    if (!scan || !this.current(context)) return null;
+    context.lastStatus = scan.started;
+    context.pollAt = scan.pollAt;
+    context.watchAt = scan.watchAt;
+    const covered = Math.min(dirtyAtListing, scan.started);
+    if (request.urgent && request.after > scan.started) context.catchUp = true;
+    const { marks, dirMarks } = scan.status?.code === 0
+      ? buildGitMarks(root, scan.status.stdout)
+      : { marks: {}, dirMarks: {} };
+    return { marks, dirMarks, branch, repoRoot: root, covered };
+  }
+
+  prepareRefreshRequest(context, visiting, now) {
+    if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting,
+      urgent: visiting || context.catchUp,
+      allowInactive: visiting,
+    };
+    context.catchUp = false;
+    context.pollAt = context.watchAt = now + 10000;
+    return request;
+  }
+
+  async performRefresh(cwd, on, request, context, cx) {
+    try {
+      this.watch(cwd, context, cx);
+      const dirtyAtListing = context.dirtyAt;
+      const targets = ["", ...this.folders];
+      await Promise.all(targets.map(path => this.loadFolder(path, context)));
+      if (!this.current(context)) return;
+      const git = await this.loadGitState(cwd, on, request, context, dirtyAtListing, cx);
+      if (!git || !this.current(context)) return;
+      if (context.dirtyAt <= git.covered) context.dirtyAt = 0;
+      this.marks = git.marks;
+      this.dirMarks = git.dirMarks;
+      this.branch = git.branch;
+      this.repoRoot = git.repoRoot;
+      this.error = null;
+    } catch (e) {
+      if (this.current(context)) this.error = String(e);
+    } finally {
+      if (this.context === context) this.loading = false;
+      cx.notify();
+    }
+  }
+
+  refresh(cx) {
+    const { cwd, on } = location(), next = key();
+    const visiting = next !== this.context?.key;
+    if (visiting) this.resetForVisit(next, cwd, on, cx);
+    const context = this.context;
+    const now = Date.now();
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    if (this.loading) return;
+    const request = this.prepareRefreshRequest(context, visiting, now);
+    this.loading = true;
+    this.limited = false;
+    cx.spawn(cx => this.performRefresh(cwd, on, request, context, cx));
+  }
+
+  toggle(path, cx) {
+    if (this.folders.has(path)) {
+      for (const folder of Array.from(this.folders)) if (folder === path || folder.startsWith(path + "/")) {
+        this.folders.delete(folder);
+        this.entries.delete(folder);
+      }
+    } else {
+      this.folders.add(path);
+      if (!this.entries.has(path) && !this.pending.has(path)) {
+        const context = this.context;
+        this.pending.add(path);
+        cx.spawn(async cx => {
+          try { await this.loadFolder(path, context); }
+          catch (e) { if (this.current(context)) this.error = String(e); }
+          finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
+        });
+      }
+    }
+    cx.notify();
+  }
+
+  toggleBranchMenu(cx) {
+    if (this.branchMenu) {
+      this.branchMenu = false;
+      this.branchError = null;
+      cx.notify();
+      return;
+    }
+    if (!this.repoRoot) return;
+    this.branchMenu = true;
+    this.branchLoading = true;
+    this.branchError = null;
+    const context = this.context, root = this.repoRoot, on = this.on;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "for-each-ref", "--format=%(refname:short)", "refs/heads"], { cwd: root, on });
+        if (!this.current(context) || !this.branchMenu) return;
+        if (r.code !== 0) throw new Error(r.stderr || "Cannot list branches");
+        this.branches = r.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      } catch (e) {
+        if (this.current(context) && this.branchMenu) this.branchError = String(e.message || e);
+      } finally {
+        if (this.context === context) this.branchLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  switchBranch(name, cx) {
+    if (!name || name === this.branch || !this.repoRoot || this.branchLoading) {
+      this.branchMenu = false;
+      this.branchError = null;
+      cx.notify();
+      return;
+    }
+    const context = this.context, root = this.repoRoot, on = this.on;
+    this.branchLoading = true;
+    this.branchError = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("git", ["checkout", name], { cwd: root, on });
+        if (!this.current(context)) return;
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot switch branch").trim());
+        this.branch = name;
+        this.branchMenu = false;
+        this.branchError = null;
+        context.catchUp = true;
+        context.dirtyAt = Date.now() + 1;
+        this.refresh(cx);
+      } catch (e) {
+        if (this.current(context)) this.branchError = String(e.message || e);
+      } finally {
+        if (this.context === context) this.branchLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  isWindowsLocal() {
+    return !this.on && window()?.platform === "windows" && !settings()?.wsl;
+  }
+
+  absPath(rel) {
+    const full = under(this.root, rel);
+    return this.isWindowsLocal() ? full.replaceAll("/", "\\") : full;
+  }
+
+  selectedList() {
+    if (!this.selected.size) return [];
+    const ordered = this.visiblePaths.filter(p => this.selected.has(p));
+    for (const p of this.selected) if (!ordered.includes(p)) ordered.push(p);
+    return ordered;
+  }
+
+  selectRange(fromPath, toPath, additive = false) {
+    const a = this.visiblePaths.indexOf(fromPath);
+    const b = this.visiblePaths.indexOf(toPath);
+    if (a < 0 || b < 0) return false;
+    const [lo, hi] = a <= b ? [a, b] : [b, a];
+    const next = additive ? new Set(this.selected) : new Set();
+    for (let i = lo; i <= hi; i++) next.add(this.visiblePaths[i]);
+    this.selected = next;
+    return true;
+  }
+
+  openDeleteDialog() {
+    const items = this.selectedList();
+    if (!items.length) return;
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const preview = items.length <= 5
+      ? items.join("\n")
+      : `${items.slice(0, 5).join("\n")}\n… and ${items.length - 5} more`;
+    menuBus.set(token, {
+      count: items.length,
+      preview,
+      onDelete: () => this.queueDelete(items),
+    });
+    openOverlay({
+      mod: "files-menu",
+      kind: "dialog",
+      modal: true,
+      width: 380,
+      height: 170,
+      props: { mode: "confirm-delete", token },
+    });
+  }
+
+  queueDelete(items) {
+    if (!items?.length || this.deleting) return;
+    this.pendingDelete = items;
+    this.showNotice(`Deleting ${items.length === 1 ? items[0].split(/[\\/]/).pop() : items.length + " items"}…`, "info", 4000);
+  }
+
+  moveCursor(delta, extend, cx) {
+    const list = this.visiblePaths;
+    if (!list.length) return;
+    const current = this.cursor ?? this.anchor;
+    let idx = current ? list.indexOf(current) : -1;
+    if (idx < 0) idx = delta > 0 ? 0 : list.length - 1;
+    else idx = Math.max(0, Math.min(list.length - 1, idx + delta));
+    const target = list[idx];
+    this.cursor = target;
+    if (extend) {
+      if (!this.anchor) this.anchor = current ?? target;
+      this.selectRange(this.anchor, target, false);
+    } else {
+      this.selected = new Set([target]);
+      this.anchor = target;
+    }
+    cx.notify();
+  }
+
+  handleEnterKey(cx) {
+    const p = this.cursor ?? this.anchor;
+    const entry = p ? this.visibleEntries.get(p) : null;
+    if (!entry) return false;
+    if (entry.dir) this.toggle(p, cx);
+    else this.show(p, cx);
+    return true;
+  }
+
+  handleRightKey(cx) {
+    const p = this.cursor ?? this.anchor;
+    const entry = p ? this.visibleEntries.get(p) : null;
+    if (!entry?.dir) return false;
+    if (!this.folders.has(p)) this.toggle(p, cx);
+    else this.moveCursor(1, false, cx);
+    return true;
+  }
+
+  handleLeftKey(cx) {
+    const p = this.cursor ?? this.anchor;
+    if (!p) return false;
+    const entry = this.visibleEntries.get(p);
+    if (entry?.dir && this.folders.has(p)) {
+      this.toggle(p, cx);
+      return true;
+    }
+    if (!p.includes("/")) return false;
+    const parent = p.slice(0, p.lastIndexOf("/"));
+    this.cursor = parent;
+    this.anchor = parent;
+    this.selected = new Set([parent]);
+    cx.notify();
+    return true;
+  }
+
+  selectAllVisible(cx) {
+    this.selected = new Set(this.visiblePaths);
+    if (!this.anchor && this.visiblePaths.length) this.anchor = this.visiblePaths[0];
+    cx.notify();
+    return true;
+  }
+
+  clearFocusSelection(cx) {
+    this.branchMenu = false;
+    this.selected = new Set();
+    this.anchor = null;
+    this.cursor = null;
+    cx.notify();
+    return true;
+  }
+
+  openRenameDialog() {
+    const items = this.selectedList();
+    if (items.length !== 1) return;
+    const path = items[0];
+    const base = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    menuBus.set(token, {
+      onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName }; },
+    });
+    openOverlay({
+      mod: "files-menu",
+      kind: "dialog",
+      modal: true,
+      width: 340,
+      height: 150,
+      props: { mode: "rename", value: base, token },
+    });
+  }
+
+  async createNewFile(parentDir, name, cx) {
+    const rel = parentDir ? `${parentDir}/${name}` : name;
+    const full = this.absPath(rel);
+    const context = this.context, on = this.on;
+    cx.spawn(async cx => {
+      try {
+        let r;
+        if (this.isWindowsLocal()) {
+          const q = full.replace(/['‘’‚‛]/g, "$&$&");
+          const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${q}') { throw 'Already exists' }; New-Item -ItemType File -Path '${q}' | Out-Null`;
+          r = await exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+        } else {
+          r = await exec("sh", ["-c", 'test ! -e "$1" && touch -- "$1"', "files-new", full], { on });
+        }
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Create failed").trim());
+        if (parentDir) this.folders.add(parentDir);
+        this.selected = new Set([rel]);
+        this.anchor = rel;
+        this.cursor = rel;
+        if (context) { context.catchUp = true; context.dirtyAt = Date.now() + 1; }
+        this.showNotice(`Created ${name}`, "success", 1500);
+        this.refresh(cx);
+      } catch (e) {
+        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
+  async execRename(fullOld, fullNew, newName, on) {
+    if (this.isWindowsLocal()) {
+      const qOld = fullOld.replace(/['‘’‚‛]/g, "$&$&");
+      const qNew = newName.replace(/['‘’‚‛]/g, "$&$&");
+      const cmd = `$ErrorActionPreference='Stop'; Rename-Item -LiteralPath '${qOld}' -NewName '${qNew}'`;
+      return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+    }
+    return exec("sh", ["-c", 'mv -- "$1" "$2"', "files-mv", fullOld, fullNew], { on });
+  }
+
+  updateRenamedFolders(oldRel, newRel) {
+    for (const folder of Array.from(this.folders)) {
+      if (folder === oldRel || folder.startsWith(oldRel + "/")) {
+        this.folders.delete(folder);
+        this.entries.delete(folder);
+        this.folders.add(newRel + folder.slice(oldRel.length));
+      }
+    }
+  }
+
+  async renameItem(oldRel, newName, cx) {
+    const parent = oldRel.includes("/") ? oldRel.slice(0, oldRel.lastIndexOf("/")) : "";
+    const newRel = parent ? `${parent}/${newName}` : newName;
+    if (newRel === oldRel) return;
+    const fullOld = this.absPath(oldRel);
+    const fullNew = this.absPath(newRel);
+    const context = this.context, on = this.on;
+    cx.spawn(async cx => {
+      try {
+        const r = await this.execRename(fullOld, fullNew, newName, on);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Rename failed").trim());
+        this.updateRenamedFolders(oldRel, newRel);
+        if (this.file === oldRel) this.file = newRel;
+        this.selected = new Set([newRel]);
+        this.anchor = newRel;
+        this.cursor = newRel;
+        if (context) { context.catchUp = true; context.dirtyAt = Date.now() + 1; }
+        this.showNotice("Renamed", "success", 1400);
+        this.refresh(cx);
+      } catch (e) {
+        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
+  handleKeyDown(e, cx) {
+    const mod = e.modifiers ?? {};
+    const cmd = Boolean(mod.control || mod.platform);
+    const shift = Boolean(mod.shift);
+    const handlers = {
+      down: () => { this.moveCursor(1, shift, cx); return true; },
+      up: () => { this.moveCursor(-1, shift, cx); return true; },
+      a: () => cmd ? this.selectAllVisible(cx) : false,
+      c: () => (cmd && this.selected.size) ? (this.copySelectedPaths(false, cx), true) : false,
+      f2: () => this.selected.size === 1 ? (this.openRenameDialog(), true) : false,
+      delete: () => this.selected.size ? (this.openDeleteDialog(cx), true) : false,
+      escape: () => this.clearFocusSelection(cx),
+      enter: () => this.handleEnterKey(cx),
+      right: () => this.handleRightKey(cx),
+      left: () => this.handleLeftKey(cx),
+    };
+    const fn = handlers[e.key];
+    if (fn?.()) cx.stop_propagation();
+  }
+
+  handleRowClick(path, entry, event, cx) {
+    this.handle.focus();
+    if (this.dragMoved) {
+      this.dragMoved = false;
+      return;
+    }
+    const mod = event?.modifiers ?? {};
+    const multi = Boolean(mod.control || mod.platform);
+    const range = Boolean(mod.shift);
+
+    if (range && this.anchor && this.selectRange(this.anchor, path, multi)) {
+      this.cursor = path;
+      cx.notify();
+      return;
+    }
+
+    if (multi) {
+      if (this.selected.has(path)) this.selected.delete(path);
+      else this.selected.add(path);
+      this.anchor = path;
+      this.cursor = path;
+      cx.notify();
+      return;
+    }
+
+    this.selected = new Set([path]);
+    this.anchor = path;
+    this.cursor = path;
+    if (entry.dir) this.toggle(path, cx);
+    else if ((event?.click_count ?? 1) >= 2) this.show(path, cx);
+    else cx.notify();
+  }
+
+  handleRowRightClick(path, entry, event, cx) {
+    this.handle.focus();
+    if (!this.selected.has(path)) {
+      this.selected = new Set([path]);
+      this.anchor = path;
+      this.cursor = path;
+    }
+    this.branchMenu = false;
+    cx.notify();
+    const items = this.selectedList();
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const preview = items.length <= 5
+      ? items.join("\n")
+      : `${items.slice(0, 5).join("\n")}\n… and ${items.length - 5} more`;
+    let parentDir = path;
+    if (!entry.dir) {
+      parentDir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    }
+    menuBus.set(token, {
+      count: items.length,
+      preview,
+      single: items.length === 1 ? { path, dir: entry.dir, open: this.folders.has(path) } : null,
+      onOpen: () => { this.pendingAction = { kind: "open", path }; },
+      onToggle: () => { this.pendingAction = { kind: "toggle", path }; },
+      onNewFile: name => { this.pendingAction = { kind: "new-file", dir: parentDir, name }; },
+      onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName }; },
+      onCopy: (relative, actionCx) => this.copySelectedPaths(relative, actionCx),
+      onDelete: () => this.queueDelete(items),
+    });
+    const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
+    openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
+  }
+
+  copySelectedPaths(relative, cx) {
+    const items = this.selectedList();
+    if (!items.length) return;
+    const text = items.map(p => relative ? p : this.absPath(p)).join("\n");
+    cx.write_to_clipboard(text);
+    const label = relative ? "rel path" : "path";
+    const title = items.length === 1 ? `Copied ${label}` : `Copied ${items.length} ${label}s`;
+    this.showNotice(title, "success", 1500);
+  }
+
+  async execDelete(targets, on) {
+    if (this.isWindowsLocal()) {
+      const calls = targets.map(p => {
+        const q = p.replace(/['‘’‚‛]/g, "$&$&");
+        return `if (Test-Path -LiteralPath '${q}' -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') }`;
+      }).join("; ");
+      const cmd = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; ${calls}`;
+      return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+    }
+    return exec("sh", ["-c", 'rm -rf -- "$@"', "files-rm", ...targets], { on });
+  }
+
+  pruneDeleted(items) {
+    for (const p of items) {
+      for (const folder of Array.from(this.folders)) {
+        if (folder === p || folder.startsWith(p + "/")) {
+          this.folders.delete(folder);
+          this.entries.delete(folder);
+        }
+      }
+      if (this.file && (this.file === p || this.file.startsWith(p + "/"))) this.show(null);
+    }
+  }
+
+  deleteSelected(items, cx) {
+    if (!items?.length || this.deleting) return;
+    const context = this.context, on = this.on;
+    const targets = items.map(p => this.absPath(p));
+    this.deleting = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await this.execDelete(targets, on);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Delete failed").trim());
+        this.pruneDeleted(items);
+        this.selected = new Set();
+        this.anchor = null;
+        if (context) {
+          context.catchUp = true;
+          context.dirtyAt = Date.now() + 1;
+        }
+        const title = items.length === 1 ? "Moved to Recycle Bin" : `Moved ${items.length} to Recycle Bin`;
+        this.showNotice(title, "success", 1600);
+        this.refresh(cx);
+      } catch (e) {
+        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3200);
+      } finally {
+        if (this.context === context) this.deleting = false;
+        cx.notify();
+      }
+    });
+  }
+
+  isMarkdownFile(path) {
+    return /\.(md|markdown)$/i.test(path ?? "");
+  }
+
+  isImageFile(path) {
+    return IMAGE_EXT.test(path ?? "");
+  }
+
+  async stageImagePreview(srcPath, ext) {
+    const cacheName = `p-${Date.now()}.${ext}`;
+    const rel = `mods/files-edited/.preview/${cacheName}`;
+    const previewDir = `${appHome().replace(/\\/g, "/").replace(/\/+$/, "")}/mods/files-edited/.preview`;
+    const dstPath = `${previewDir}/${cacheName}`;
+    if (this.isWindowsLocal()) {
+      const s = psQuote(srcPath), d = psQuote(previewDir), out = psQuote(dstPath);
+      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Get-ChildItem -LiteralPath '${d}' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath '${s}' -Destination '${out}' -Force; (Get-Item -LiteralPath '${s}').Length`;
+      const r = await exec("powershell", ["-NoProfile", "-Command", cmd]);
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
+      return { rel, size: Number(r.stdout.trim()) };
+    }
+    const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/* && cp -- "$2" "$3" && wc -c < "$2"', "files-img", previewDir, srcPath, dstPath]);
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
+    return { rel, size: Number(r.stdout.trim()) };
+  }
+
+  openExternal(path, cx) {
+    if (!path || this.on) return;
+    const target = this.absPath(path);
+    cx.spawn(async () => {
+      try {
+        if (this.isWindowsLocal()) {
+          await exec("powershell", ["-NoProfile", "-Command", `Start-Process -FilePath '${psQuote(target)}'`]);
+        } else {
+          await exec("sh", ["-c", 'open "$1" 2>/dev/null || xdg-open "$1" >/dev/null 2>&1 &', "files-open", target]);
+        }
+      } catch (e) {
+        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+      }
+    });
+  }
+
+  loadImage(path, context, root, cx) {
+    const ext = (path.split(".").pop() || "png").toLowerCase();
+    const isSvg = ext === "svg";
+    cx.spawn(async cx => {
+      try {
+        const [{ rel, size }, svgText] = await Promise.all([
+          this.stageImagePreview(this.absPath(path), ext),
+          isSvg ? readTextFile(under(root, path), { on: null }).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (this.file !== path || !this.current(context)) return;
+        this.imageSrc = rel;
+        const sizeLabel = formatBytes(size);
+        this.imageMeta = sizeLabel ? `${ext.toUpperCase()} · ${sizeLabel}` : ext.toUpperCase();
+        if (isSvg && svgText !== null && !svgText.includes("\0")) {
+          const truncated = svgText.length > 400000;
+          const bounded = truncated ? svgText.slice(0, 400000) + "\n… (file truncated)" : svgText;
+          this.fileOriginal = svgText;
+          this.fileTruncated = truncated;
+          this.code = this.createEditorState(path, bounded, truncated);
+        }
+      } catch {
+        if (this.file === path && this.current(context)) this.fileError = "Cannot preview this image";
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
+  createEditorState(path, bounded, readonly) {
+    const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
+    const state = EditorState.new({
+      language: LANG[ext] ?? ext,
+      readonly,
+      value: bounded,
+      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 },
+    });
+    if (!readonly) {
+      state.on?.("change", (_e, innerCx) => {
+        if (this.code !== state) return;
+        const current = state.value();
+        const dirty = current !== this.fileOriginal;
+        if (this.mdText !== null) this.mdText = current;
+        if (dirty !== this.fileDirty) {
+          this.fileDirty = dirty;
+          innerCx?.notify?.();
+        }
+      });
+    }
+    return state;
+  }
+
+  resetPreview(path) {
+    this.code?.release();
+    this.code = null;
+    this.file = path;
+    this.fileError = null;
+    this.mdText = null;
+    this.mdRaw = false;
+    this.imageSrc = null;
+    this.imageMeta = null;
+    this.imageRaw = false;
+    this.fileOriginal = null;
+    this.fileDirty = false;
+    this.fileSaving = false;
+    this.fileTruncated = false;
+  }
+
+  show(path, cx) {
+    this.resetPreview(path);
+    if (!path || !cx) return;
+    const context = this.context, root = this.root, on = this.on;
+    if (this.isImageFile(path)) {
+      if (on) { this.fileError = "Remote image preview is not available"; cx.notify(); return; }
+      this.loadImage(path, context, root, cx);
+      return;
+    }
+    cx.spawn(async cx => {
+      try {
+        const text = await readTextFile(under(root, path), { on });
+        if (this.file !== path || !this.current(context)) return;
+        if (text === null) { this.fileError = "This file is no longer available"; return; }
+        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        const truncated = text.length > 400000;
+        const bounded = truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text;
+        this.fileOriginal = text;
+        this.fileTruncated = truncated;
+        if (this.isMarkdownFile(path)) this.mdText = bounded;
+        this.code = this.createEditorState(path, bounded, Boolean(on) || truncated);
+      } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
+      finally { cx.notify(); }
+    });
+  }
+
+  saveFile(cx) {
+    if (!this.file || !this.code || this.on || this.fileTruncated || this.fileSaving) return;
+    const next = this.code.value();
+    const expected = this.fileOriginal;
+    if (next === expected) return;
+    const targetPath = this.absPath(this.file);
+    const activeFile = this.file;
+    this.fileSaving = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        await writeTextFile(targetPath, next, expected);
+        if (this.file !== activeFile) return;
+        this.fileOriginal = next;
+        this.fileDirty = false;
+        if (this.mdText !== null) this.mdText = next;
+        if (this.context) {
+          this.context.catchUp = true;
+          this.context.dirtyAt = Date.now() + 1;
+        }
+        this.showNotice("Saved", "success", 1400);
+      } catch (e) {
+        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3200);
+      } finally {
+        this.fileSaving = false;
+        cx.notify();
+      }
+    });
+  }
+
+  rowMarkStyle(entry, mark, selected, t) {
+    const tint = mark ? markColor(mark, t) : null;
+    const iconName = entry.dir ? "folder" : "file";
+    let iconColor = t.muted;
+    if (selected) iconColor = t.foreground;
+    if (tint) iconColor = tint;
+    const nameColor = tint ?? t.foreground;
+    return { tint, iconName, iconColor, nameColor };
+  }
+
+  renderRowBadge(entry, mark, tint) {
+    if (!mark) return null;
+    if (entry.dir) return div().size(5).rounded(0).flex_none().bg(tint);
+    return div().text_size(11).text_color(tint).child(MARK_LABEL[mark] ?? mark);
+  }
+
+  renderRow(path, entry, depth, t) {
+    const open = this.folders.has(path);
+    const full = normPath(under(this.root, path));
+    const mark = entry.dir ? this.dirMarks[full] : this.marks[full];
+    const selected = this.selected.has(path);
+    const { tint, iconName, iconColor, nameColor } = this.rowMarkStyle(entry, mark, selected, t);
+    const chevronIcon = open ? "down" : "right";
+    const chevron = entry.dir
+      ? svg(`mods/files-edited/chevron-${chevronIcon}.svg`).size(12).flex_none().text_color(t.dim)
+      : div().w(12).flex_none();
+    const badge = this.renderRowBadge(entry, mark, tint);
+    return h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(0).cursor_pointer()
+      .when(selected, el => el.bg(t.hover).border_1().border_color(t.border))
+      .when(!selected, el => el.hover(s => s.bg(t.hover)))
+      .on_mouse_down("left", (_e, cx) => {
+        this.dragActive = true;
+        this.dragStart = path;
+        this.dragMoved = false;
+        this.handle.focus();
+        cx.notify();
+      })
+      .on_hover((hovered, cx) => {
+        if (hovered && this.dragActive && this.dragStart && this.dragStart !== path) {
+          this.dragMoved = true;
+          this.anchor = this.dragStart;
+          this.cursor = path;
+          this.selectRange(this.dragStart, path, false);
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", () => { this.dragActive = false; })
+      .on_click((e, cx) => this.handleRowClick(path, entry, e, cx))
+      .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.handleRowRightClick(path, entry, e, cx); })
+      .child(chevron)
+      .child(svg(`mods/files-edited/${iconName}.svg`).size(14).flex_none().text_color(iconColor))
+      .child(div().flex_1().min_w(0).truncate().when(Boolean(tint || selected), el => el.text_color(nameColor)).child(entry.name))
+      .when(Boolean(badge), el => el.child(badge));
+  }
+
+  rows(prefix, depth, out, t) {
+    if (out.length >= TOTAL || depth > 40) return out;
+    for (const entry of this.entries.get(prefix) ?? []) {
+      if (out.length >= TOTAL) break;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      this.visiblePaths.push(path);
+      this.visibleEntries.set(path, entry);
+      out.push(this.renderRow(path, entry, depth, t));
+      if (entry.dir && this.folders.has(path)) this.rows(path, depth + 1, out, t);
+    }
+    return out;
+  }
+
+  emptyStateText() {
+    if (this.error) return this.error;
+    if (this.loading) return "Loading files…";
+    if (this.root) return "No files";
+    return "No folder";
+  }
+
+  renderMdToggle(t) {
+    return h_flex().id("files-md-toggle").px(7).h(18).flex_none().items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+      .on_click((_e, cx) => {
+        if (this.mdRaw && this.code) this.mdText = this.code.value();
+        this.mdRaw = !this.mdRaw;
+        cx.notify();
+      })
+      .child(this.mdRaw ? "Preview" : "Edit");
+  }
+
+  renderSaveButton(t) {
+    return h_flex().id("files-save-btn").px(7).h(18).flex_none().gap(4).items_center().rounded(0).bg(t.solid).cursor_pointer().text_size(11).text_color(t.solid_foreground).hover(s => s.opacity(0.88))
+      .on_click((_e, cx) => this.saveFile(cx))
+      .child(this.fileSaving ? "Saving…" : "Save");
+  }
+
+  renderImageToggle(t) {
+    return h_flex().id("files-img-toggle").px(7).h(18).flex_none().items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+      .on_click((_e, cx) => {
+        this.imageRaw = !this.imageRaw;
+        cx.notify();
+      })
+      .child(this.imageRaw ? "Preview" : "Edit");
+  }
+
+  renderOpenExternalButton(t) {
+    return h_flex().id("files-open-ext-btn").px(7).h(18).flex_none().items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+      .on_click((_e, cx) => this.openExternal(this.file, cx))
+      .child("Open");
+  }
+
+  renderHeaderActions(t) {
+    if (!this.file) {
+      if (!this.branch) return [];
+      return [h_flex().id("files-branch-btn").min_w(0).gap(4).px(6).h(18).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+        .on_click((_e, cx) => this.toggleBranchMenu(cx))
+        .child(svg("mods/files-edited/git-branch.svg").size(11).flex_none().text_color(t.dim))
+        .child(div().min_w(0).truncate().child(this.branch))];
+    }
+    const items = [];
+    if (this.mdText !== null) items.push(this.renderMdToggle(t));
+    if (this.imageSrc && this.code) items.push(this.renderImageToggle(t));
+    if (this.imageSrc && !this.on) items.push(this.renderOpenExternalButton(t));
+    if (this.fileDirty) items.push(this.renderSaveButton(t));
+    return items;
+  }
+
+  renderHeader(t, bare) {
+    const title = bare ? div().font_medium() : div().font_semibold();
+    const label = this.file ?? this.root?.split(/[\\/]/).pop() ?? "";
+    const rightSize = bare ? 12.5 : 12;
+    return h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
+      .when(bare, el => el.text_size(12.5))
+      .when(!bare, el => el.border_b(1).border_color(t.border))
+      .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+      .child(title.child("Files"))
+      .children(this.renderHeaderActions(t))
+      .child(div().flex_1().min_w(0).truncate().text_right().text_size(rightSize).text_color(this.fileDirty ? t.foreground : t.dim).child(this.fileDirty ? `● ${label}` : label));
+  }
+
+  renderBranchMenu(t) {
+    return v_flex().id("files-branch-menu").flex_none().max_h(220).overflow_y_scrollbar().px(6).py(4).border_b(1).border_color(t.border).bg(t.background)
+      .when(Boolean(this.branchError), el => el.child(div().px(8).py(4).text_size(11).text_color(t.ansi1).child(this.branchError)))
+      .when(this.branchLoading && !this.branches.length, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("Loading branches…")))
+      .children(this.branches.map(name => {
+        const active = name === this.branch;
+        return h_flex().id(`branch-${name}`).h(26).flex_none().px(8).gap(6).items_center().rounded(0).cursor_pointer().text_size(12).hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.switchBranch(name, cx))
+          .child(div().w(12).flex_none().text_color(active ? t.ansi2 : t.dim).child(active ? "✓" : ""))
+          .child(div().flex_1().min_w(0).truncate().text_color(active ? t.foreground : t.muted).child(name));
+      }))
+      .when(!this.branchLoading && !this.branches.length && !this.branchError, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("No local branches")));
+  }
+
+  renderPreview(font, t) {
+    if (this.imageSrc && !this.imageRaw) {
+      return v_flex().id("files-img-view").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10).items_center()
+        .child(div().w_full().max_w_full().p(8).rounded(0).border_1().border_color(t.border).bg(t.raised).flex().items_center().justify_center()
+          .child(image(this.imageSrc).w_full().max_w_full()))
+        .when(Boolean(this.imageMeta), el => el.child(div().text_size(11).text_color(t.dim).child(this.imageMeta)));
+    }
+    if (this.mdText !== null && !this.mdRaw) {
+      return v_flex().id("files-md-view").flex_1().min_h(0).overflow_y_scrollbar().p(14)
+        .child(TextView.markdown("files-md", this.mdText));
+    }
+    if (this.code) {
+      return v_flex().id("files-editor-wrap").flex_1().min_h(0)
+        .on_key_down((e, cx) => {
+          const mod = e.modifiers ?? {};
+          if (e.key === "s" && (mod.control || mod.platform)) {
+            this.saveFile(cx);
+            cx.stop_propagation();
+          }
+        })
+        .child(Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0));
+    }
+    return div().p(12).text_color(t.dim).child(this.fileError || "Loading file…");
+  }
+
+  render(_cx) {
+    if (key() !== this.context?.key) this.pendingVisit = true;
+    const t = theme();
+    const font = this.code ? settings() : null;
+    const bare = props()?.bare === true;
+    this.visiblePaths = [];
+    this.visibleEntries = new Map();
+    const treeRows = !this.file ? this.rows("", 0, [], t) : [];
+    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .on_window_mouse_up("left", () => { this.dragActive = false; })
+      .when(!bare, el => el.rounded(0).bg(t.background).border_1().border_color(t.border))
+      .child(this.renderHeader(t, bare))
+      .when(!this.file && this.branchMenu, el => el.child(this.renderBranchMenu(t)))
+      .when(!this.file, el => el.child(v_flex().id("files-tree").track_focus(this.handle).on_key_down((e, cx) => this.handleKeyDown(e, cx)).flex_1().min_h(0).overflow_y_scrollbar().p(6).children(treeRows)
+        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.emptyStateText())))
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
+      .when(Boolean(this.file), el => el.child(this.renderPreview(font, t)))
+      .when(Boolean(this.notice), el => el.child(h_flex().id("files-notice").h(26).flex_none().px(10).gap(6).items_center().border_t(1).border_color(t.border).bg(t.popover).text_size(11.5)
+        .child(div().size(6).rounded(3).flex_none().bg(this.notice.level === "error" ? t.ansi1 : t.ansi2))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(this.notice.text))));
+  }
+}
