@@ -18,3 +18,5 @@ export class ScrollHandle {
     return {};
   }
 }
+export const Scrollbar = { vertical: () => ({}) };
+export const v_virtual_list = () => ({});

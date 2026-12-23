@@ -118,13 +118,28 @@ function parseNumstat(results) {
   return stats;
 }
 
-function parseStatusFiles(shown, stats) {
+export function parseStatusFiles(shown, stats) {
   return shown.map((entry) => {
     const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
     const staged = xy[0] !== " " && xy[0] !== "?";
     const stat = stats[path] ?? { add: 0, del: 0 };
-    return { path, status: statusLetter(xy, fresh), fresh, staged, ...stat };
+    return { path, xy, status: statusLetter(xy, fresh), fresh, staged, ...stat };
   });
+}
+
+export function discardCommands(file, hasHead) {
+  const path = file.path;
+  const xy = file.xy ?? "";
+  if (file.fresh) return [["clean", "-fd", "--", path]];
+  if (!hasHead) return [["rm", "--cached", "--", path]];
+  if (xy === "AD" || xy === "DD") return [["rm", "--cached", "--", path]];
+  if (xy === "AA" || xy === "UA" || xy === "DU") {
+    return [["reset", "HEAD", "--", path], ["clean", "-fd", "--", path]];
+  }
+  if (file.status === "A" || xy[0] === "A") {
+    return [["reset", "HEAD", "--", path], ["clean", "-fd", "--", path]];
+  }
+  return [["checkout", "HEAD", "--", path]];
 }
 
 async function loadNumstats(git, tracked, hasHead) {
@@ -482,6 +497,7 @@ export default class Changes extends View {
   }
 
   discardFile(file, cx) {
+    if (this.busy || this.loading) return;
     if (this.confirmDiscard !== file.path) {
       this.confirmDiscard = file.path;
       this.confirmDiscardUntil = Date.now() + 4000;
@@ -490,16 +506,7 @@ export default class Changes extends View {
     }
     this.confirmDiscard = null;
     this.confirmDiscardUntil = 0;
-    let cmds;
-    if (file.fresh) {
-      cmds = [["clean", "-f", "--", file.path]];
-    } else if (!this.hasHead) {
-      cmds = [["rm", "--cached", "--", file.path]];
-    } else if (file.status === "A") {
-      cmds = [["reset", "HEAD", "--", file.path], ["clean", "-f", "--", file.path]];
-    } else {
-      cmds = [["checkout", "HEAD", "--", file.path]];
-    }
+    const cmds = discardCommands(file, this.hasHead);
     this.runGitAction("discard", "Discard", cmds, "Discarded", cx);
   }
 
