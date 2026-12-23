@@ -403,4 +403,52 @@ describe("Files + FilesMenu integration", () => {
     assert.equal(f.code.value(), "unsaved draft");
     assert.deepEqual(restored, [{ path: "notes.txt", value: "unsaved draft", readonly: false }]);
   });
+
+  it("restores mdText when restoring a markdown draft so Edit/Preview button stays visible", () => {
+    const f = makeFiles({ root: "D:\\Repo" });
+    f.context = { key: "k", cwd: "D:\\Repo", on: undefined };
+    f.createEditorState = (_p, value) => ({ value: () => value, release: () => {} });
+    const cx = { notify: () => {} };
+    f.show("README.md", cx, { path: "README.md", value: "# Edited", original: "# Old", mdRaw: true });
+    assert.equal(f.mdText, "# Edited");
+    assert.equal(f.mdRaw, true);
+    assert.equal(f.fileDirty, true);
+  });
+
+  it("clears confirmBackFile on save and expires after timeout so back button warns again", async () => {
+    const f = makeFiles({ root: "D:\\Repo" });
+    f.file = "app.js";
+    f.fileOriginal = "v0";
+    f.fileDirty = true;
+    f.fileSaving = false;
+    f.fileTruncated = false;
+    f.code = { value: () => "v1", release: () => {} };
+    f.confirmBackFile = null;
+    f.confirmBackUntil = 0;
+
+    let pending = Promise.resolve();
+    const cx = { notify: () => {}, spawn: fn => { pending = fn(cx); } };
+    // First back click warns and sets timeout
+    f.handleBackClick(cx);
+    assert.equal(f.file, "app.js");
+    assert.equal(f.confirmBackFile, "app.js");
+    assert.ok(f.confirmBackUntil > Date.now());
+
+    // Saving clears confirmBackFile so editing again warns on next back click
+    f.saveFile(cx);
+    await pending;
+    assert.equal(f.confirmBackFile, null);
+    assert.equal(f.confirmBackUntil, 0);
+
+    // Expired confirmation warns again instead of discarding
+    f.fileDirty = true;
+    f.confirmBackFile = "app.js";
+    f.confirmBackUntil = Date.now() - 1;
+    f.handleBackClick(cx);
+    assert.equal(f.file, "app.js");
+
+    // Second click within timeout discards
+    f.handleBackClick(cx);
+    assert.equal(f.file, null);
+  });
 });

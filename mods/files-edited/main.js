@@ -1363,6 +1363,8 @@ export default class Files extends View {
     if (!readonly) {
       state.on?.("change", (_e, innerCx) => {
         if (this.code !== state) return;
+        this.confirmBackFile = null;
+        this.confirmBackUntil = 0;
         const current = state.value();
         const dirty = current !== this.fileOriginal;
         if (this.mdText !== null) this.mdText = current;
@@ -1393,6 +1395,7 @@ export default class Files extends View {
     this.fileReloading = false;
     this.fileTruncated = false;
     this.confirmBackFile = null;
+    this.confirmBackUntil = 0;
   }
 
   loadText(path, context, root, on, cx) {
@@ -1419,6 +1422,7 @@ export default class Files extends View {
       this.fileOriginal = draft.original;
       this.fileDirty = true;
       this.mdRaw = Boolean(draft.mdRaw);
+      if (this.isMarkdownFile(path)) this.mdText = draft.value;
       this.code = this.createEditorState(path, draft.value, Boolean(on));
       cx.notify();
       return;
@@ -1447,6 +1451,8 @@ export default class Files extends View {
         this.fileOriginal = next;
         const current = this.code?.value() ?? next;
         this.fileDirty = current !== next;
+        this.confirmBackFile = null;
+        this.confirmBackUntil = 0;
         if (this.mdText !== null) this.mdText = current;
         if (this.context) {
           this.context.catchUp = true;
@@ -1629,6 +1635,18 @@ export default class Files extends View {
     return items;
   }
 
+  handleBackClick(cx) {
+    if (this.fileDirty && (this.confirmBackFile !== this.file || Date.now() >= this.confirmBackUntil)) {
+      this.confirmBackFile = this.file;
+      this.confirmBackUntil = Date.now() + 4000;
+      this.showNotice("Unsaved changes — press ← again to discard, or Ctrl+S to save", "error", 3000);
+      cx.notify();
+      return;
+    }
+    this.show(null);
+    cx.notify();
+  }
+
   renderHeader(t, bare) {
     const title = bare ? div().font_medium() : div().font_semibold();
     const label = this.file ?? this.root?.split(/[\\/]/).pop() ?? "";
@@ -1636,16 +1654,7 @@ export default class Files extends View {
     return h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
       .when(bare, el => el.text_size(12.5))
       .when(!bare, el => el.border_b(1).border_color(t.border))
-      .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => {
-        if (this.fileDirty && this.confirmBackFile !== this.file) {
-          this.confirmBackFile = this.file;
-          this.showNotice("Unsaved changes — press ← again to discard, or Ctrl+S to save", "error", 3000);
-          cx.notify();
-          return;
-        }
-        this.show(null);
-        cx.notify();
-      }).child("←")))
+      .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.handleBackClick(cx)).child("←")))
       .child(title.child("Files"))
       .children(this.renderHeaderActions(t))
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(rightSize).text_color(this.fileDirty ? t.foreground : t.dim).child(this.fileDirty ? `● ${label}` : label));
