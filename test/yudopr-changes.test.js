@@ -16,7 +16,7 @@ registerHooks({
   },
 });
 
-const { discardCommands, parseStatusFiles } = await import("../mods/yudopr-changes/main.js");
+const { default: Changes, discardCommands, parseStatusFiles } = await import("../mods/yudopr-changes/main.js");
 
 describe("yudopr-changes parseStatusFiles & discardCommands", () => {
   it("preserves raw xy status code on parsed files", () => {
@@ -55,8 +55,8 @@ describe("yudopr-changes parseStatusFiles & discardCommands", () => {
     ]);
   });
 
-  it("handles merge conflicts absent from HEAD (AA, UA, DU) without failing checkout HEAD", () => {
-    for (const entry of ["AA both.js", "UA theirs.js", "DU deleted-us.js"]) {
+  it("handles merge conflicts absent from HEAD (UA, DU) without failing checkout HEAD", () => {
+    for (const entry of ["UA theirs.js", "DU deleted-us.js"]) {
       const [file] = parseStatusFiles([entry], {});
       assert.deepEqual(discardCommands(file, true), [
         ["reset", "HEAD", "--", file.path],
@@ -65,10 +65,50 @@ describe("yudopr-changes parseStatusFiles & discardCommands", () => {
     }
   });
 
+  it("uses checkout HEAD for AA conflicts since our version exists in HEAD", () => {
+    const [file] = parseStatusFiles(["AA both.js"], {});
+    assert.deepEqual(discardCommands(file, true), [["checkout", "HEAD", "--", "both.js"]]);
+  });
+
   it("uses checkout HEAD for tracked modifications, deletions, and UU conflicts", () => {
     for (const entry of ["M  mod.js", " M work.js", "D  del.js", "UU both-mod.js"]) {
       const [file] = parseStatusFiles([entry], {});
       assert.deepEqual(discardCommands(file, true), [["checkout", "HEAD", "--", file.path]]);
+    }
+  });
+});
+
+describe("yudopr-changes runGitAction", () => {
+  it("passes --literal-pathspecs to git so filenames with glob characters only hit themselves", async () => {
+    const calls = [];
+    globalThis.__testHerdr = {
+      exec: async (cmd, args) => {
+        calls.push([cmd, args]);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    try {
+      const changes = new Changes();
+      changes.root = "D:\\Project\\demo";
+      changes.on = null;
+      changes.busy = false;
+      changes.loading = false;
+      changes.context = { key: JSON.stringify({ on: null }) };
+      changes.current = () => true;
+      changes.refresh = () => {};
+
+      let pending = Promise.resolve();
+      const cx = {
+        spawn: fn => { pending = fn(cx); },
+        notify: () => {},
+      };
+
+      changes.runGitAction("discard", "Discard", [["clean", "-fd", "--", "[ab].txt"]], "Discarded", cx);
+      await pending;
+
+      assert.deepEqual(calls, [["git", ["--literal-pathspecs", "clean", "-fd", "--", "[ab].txt"]]]);
+    } finally {
+      delete globalThis.__testHerdr;
     }
   });
 });

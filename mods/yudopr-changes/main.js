@@ -133,9 +133,10 @@ export function discardCommands(file, hasHead) {
   if (file.fresh) return [["clean", "-fd", "--", path]];
   if (!hasHead) return [["rm", "--cached", "--", path]];
   if (xy === "AD" || xy === "DD") return [["rm", "--cached", "--", path]];
-  if (xy === "AA" || xy === "UA" || xy === "DU") {
+  if (xy === "UA" || xy === "DU") {
     return [["reset", "HEAD", "--", path], ["clean", "-fd", "--", path]];
   }
+  if (xy === "AA") return [["checkout", "HEAD", "--", path]];
   if (file.status === "A" || xy[0] === "A") {
     return [["reset", "HEAD", "--", path], ["clean", "-fd", "--", path]];
   }
@@ -460,7 +461,7 @@ export default class Changes extends View {
     cx.spawn(async (cx) => {
       try {
         for (const args of commands) {
-          const r = await exec("git", args, { cwd: root, on });
+          const r = await exec("git", ["--literal-pathspecs", ...args], { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout || `${label} failed`).trim());
         }
         if (this.current(context)) {

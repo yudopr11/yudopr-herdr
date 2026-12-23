@@ -1,7 +1,10 @@
 export const spaces = () => [];
 export const panes = () => [];
 export const focused = () => null;
-export const exec = async () => ({ code: 0, stdout: "", stderr: "" });
+export const exec = async (...args) => {
+  if (globalThis.__testHerdr?.exec) return globalThis.__testHerdr.exec(...args);
+  return { code: 0, stdout: "", stderr: "" };
+};
 export const readTextFile = async () => "";
 export const writeTextFile = async () => {};
 export const watchFolder = () => ({ cancel() {} });
