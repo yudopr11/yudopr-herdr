@@ -380,6 +380,7 @@ export default class Files extends View {
       this.branch = git.branch;
       this.repoRoot = git.repoRoot;
       this.error = null;
+      this.refreshOpenFile(context, cwd, on, cx);
     } catch (e) {
       if (this.current(context)) this.error = String(e);
     } finally {
@@ -889,6 +890,19 @@ export default class Files extends View {
     return IMAGE_EXT.test(path ?? "");
   }
 
+  async getImageStamp(srcPath) {
+    if (this.isWindowsLocal()) {
+      const s = psQuote(srcPath);
+      const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${s}' -PathType Leaf) { $i = Get-Item -LiteralPath '${s}'; '{0}:{1}' -f $i.LastWriteTimeUtc.Ticks, $i.Length }`;
+      const r = await exec("powershell", ["-NoProfile", "-Command", cmd]);
+      if (r.code !== 0) return null;
+      return r.stdout.trim() || null;
+    }
+    const r = await exec("sh", ["-c", '[ -f "$1" ] || exit 0; stat -c "%Y:%s" "$1" 2>/dev/null || stat -f "%m:%z" "$1" 2>/dev/null', "files-stat", srcPath]);
+    if (r.code !== 0) return null;
+    return r.stdout.trim() || null;
+  }
+
   async stageImagePreview(srcPath, ext) {
     const cacheName = `p-${Date.now()}.${ext}`;
     const rel = `mods/files-edited/.preview/${cacheName}`;
@@ -896,14 +910,16 @@ export default class Files extends View {
     const dstPath = `${previewDir}/${cacheName}`;
     if (this.isWindowsLocal()) {
       const s = psQuote(srcPath), d = psQuote(previewDir), out = psQuote(dstPath);
-      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Get-ChildItem -LiteralPath '${d}' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath '${s}' -Destination '${out}' -Force; (Get-Item -LiteralPath '${s}').Length`;
+      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Get-ChildItem -LiteralPath '${d}' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath '${s}' -Destination '${out}' -Force; $i = Get-Item -LiteralPath '${s}'; '{0}|{1}' -f $i.Length, $i.LastWriteTimeUtc.Ticks`;
       const r = await exec("powershell", ["-NoProfile", "-Command", cmd]);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
-      return { rel, size: Number(r.stdout.trim()) };
+      const [lenStr, ticks] = r.stdout.trim().split("|");
+      return { rel, size: Number(lenStr), stamp: ticks ? `${ticks}:${lenStr}` : null };
     }
-    const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/* && cp -- "$2" "$3" && wc -c < "$2"', "files-img", previewDir, srcPath, dstPath]);
+    const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/* && cp -- "$2" "$3" && printf "%s|%s" "$(wc -c < "$2" | tr -d " ")" "$(stat -c "%Y:%s" "$2" 2>/dev/null || stat -f "%m:%z" "$2" 2>/dev/null)"', "files-img", previewDir, srcPath, dstPath]);
     if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
-    return { rel, size: Number(r.stdout.trim()) };
+    const [lenStr, stamp] = r.stdout.trim().split("|");
+    return { rel, size: Number(lenStr), stamp: stamp || null };
   }
 
   openExternal(path, cx) {
@@ -922,30 +938,131 @@ export default class Files extends View {
     });
   }
 
+  applyImageResult(path, ext, isSvg, staged, svgText) {
+    this.imageSrc = staged.rel;
+    this.imageStamp = staged.stamp;
+    this.fileError = null;
+    const sizeLabel = formatBytes(staged.size);
+    this.imageMeta = sizeLabel ? `${ext.toUpperCase()} · ${sizeLabel}` : ext.toUpperCase();
+    if (isSvg && svgText !== null && !svgText.includes("\0") && !this.fileDirty) {
+      const truncated = svgText.length > 400000;
+      const bounded = truncated ? svgText.slice(0, 400000) + "\n… (file truncated)" : svgText;
+      if (svgText !== this.fileOriginal || !this.code) {
+        this.code?.release();
+        this.fileOriginal = svgText;
+        this.fileTruncated = truncated;
+        this.code = this.createEditorState(path, bounded, truncated);
+      }
+    }
+  }
+
   loadImage(path, context, root, cx) {
     const ext = (path.split(".").pop() || "png").toLowerCase();
     const isSvg = ext === "svg";
     cx.spawn(async cx => {
       try {
-        const [{ rel, size }, svgText] = await Promise.all([
+        const [staged, svgText] = await Promise.all([
           this.stageImagePreview(this.absPath(path), ext),
           isSvg ? readTextFile(under(root, path), { on: null }).catch(() => null) : Promise.resolve(null),
         ]);
         if (this.file !== path || !this.current(context)) return;
-        this.imageSrc = rel;
-        const sizeLabel = formatBytes(size);
-        this.imageMeta = sizeLabel ? `${ext.toUpperCase()} · ${sizeLabel}` : ext.toUpperCase();
-        if (isSvg && svgText !== null && !svgText.includes("\0")) {
-          const truncated = svgText.length > 400000;
-          const bounded = truncated ? svgText.slice(0, 400000) + "\n… (file truncated)" : svgText;
-          this.fileOriginal = svgText;
-          this.fileTruncated = truncated;
-          this.code = this.createEditorState(path, bounded, truncated);
-        }
+        this.applyImageResult(path, ext, isSvg, staged, svgText);
       } catch {
         if (this.file === path && this.current(context)) this.fileError = "Cannot preview this image";
       } finally {
         cx.notify();
+      }
+    });
+  }
+
+  refreshOpenFile(context, root, on, cx) {
+    const path = this.file;
+    if (!path || this.fileDirty || this.fileSaving || this.fileReloading) return;
+    if (this.isImageFile(path)) {
+      if (on) return;
+      this.refreshOpenImage(path, context, root, cx);
+      return;
+    }
+    this.refreshOpenText(path, context, root, on, cx);
+  }
+
+  isStalePreview(path, context) {
+    return this.file !== path || !this.current(context) || this.fileDirty || this.fileSaving;
+  }
+
+  clearPreviewState(message) {
+    this.code?.release();
+    this.code = null;
+    this.mdText = null;
+    this.fileOriginal = null;
+    this.imageSrc = null;
+    this.imageMeta = null;
+    this.imageStamp = null;
+    this.fileError = message;
+  }
+
+  applyTextContent(path, text, on) {
+    if (text === null) {
+      this.clearPreviewState("This file is no longer available");
+      return true;
+    }
+    if (text.includes("\0")) {
+      this.clearPreviewState("Binary file · no text preview");
+      return true;
+    }
+    if (text === this.fileOriginal && this.code) return false;
+    const truncated = text.length > 400000;
+    const bounded = truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text;
+    this.code?.release();
+    this.fileError = null;
+    this.fileOriginal = text;
+    this.fileTruncated = truncated;
+    if (this.isMarkdownFile(path)) this.mdText = bounded;
+    this.code = this.createEditorState(path, bounded, Boolean(on) || truncated);
+    return true;
+  }
+
+  refreshOpenText(path, context, root, on, cx) {
+    this.fileReloading = true;
+    cx.spawn(async cx => {
+      try {
+        const text = await readTextFile(under(root, path), { on });
+        if (this.isStalePreview(path, context)) return;
+        if (this.applyTextContent(path, text, on)) cx.notify();
+      } catch {
+        // Keep the existing preview visible on transient read errors.
+      } finally {
+        if (this.file === path) this.fileReloading = false;
+      }
+    });
+  }
+
+  refreshOpenImage(path, context, root, cx) {
+    const ext = (path.split(".").pop() || "png").toLowerCase();
+    const isSvg = ext === "svg";
+    const srcPath = this.absPath(path);
+    this.fileReloading = true;
+    cx.spawn(async cx => {
+      try {
+        const stamp = await this.getImageStamp(srcPath);
+        if (this.isStalePreview(path, context)) return;
+        if (!stamp) {
+          this.clearPreviewState("This file is no longer available");
+          cx.notify();
+          return;
+        }
+        if (stamp === this.imageStamp) return;
+        const [staged, svgText] = await Promise.all([
+          this.stageImagePreview(srcPath, ext),
+          isSvg ? readTextFile(under(root, path), { on: null }).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (this.isStalePreview(path, context)) return;
+        this.applyImageResult(path, ext, isSvg, staged, svgText);
+        cx.notify();
+      } catch {
+        // Keep the existing image preview visible on transient read errors.
+      } finally {
+        if (this.file === path) this.fileReloading = false;
       }
     });
   }
@@ -982,11 +1099,29 @@ export default class Files extends View {
     this.mdRaw = false;
     this.imageSrc = null;
     this.imageMeta = null;
+    this.imageStamp = null;
     this.imageRaw = false;
     this.fileOriginal = null;
     this.fileDirty = false;
     this.fileSaving = false;
+    this.fileReloading = false;
     this.fileTruncated = false;
+  }
+
+  loadText(path, context, root, on, cx) {
+    cx.spawn(async cx => {
+      try {
+        const text = await readTextFile(under(root, path), { on });
+        if (this.file !== path || !this.current(context)) return;
+        this.applyTextContent(path, text, on);
+      } catch {
+        if (this.file === path && this.current(context)) {
+          this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
+        }
+      } finally {
+        cx.notify();
+      }
+    });
   }
 
   show(path, cx) {
@@ -998,21 +1133,7 @@ export default class Files extends View {
       this.loadImage(path, context, root, cx);
       return;
     }
-    cx.spawn(async cx => {
-      try {
-        const text = await readTextFile(under(root, path), { on });
-        if (this.file !== path || !this.current(context)) return;
-        if (text === null) { this.fileError = "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
-        const truncated = text.length > 400000;
-        const bounded = truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text;
-        this.fileOriginal = text;
-        this.fileTruncated = truncated;
-        if (this.isMarkdownFile(path)) this.mdText = bounded;
-        this.code = this.createEditorState(path, bounded, Boolean(on) || truncated);
-      } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
-      finally { cx.notify(); }
-    });
+    this.loadText(path, context, root, on, cx);
   }
 
   saveFile(cx) {
