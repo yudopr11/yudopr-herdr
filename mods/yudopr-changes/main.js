@@ -1,4 +1,4 @@
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
 
@@ -138,7 +138,7 @@ export default class Changes extends View {
     this.files = []; this.rows = []; this.longest = 0; this.gutterChars = 4; this.message = ""; this.handle = cx.focus_handle();
     this.action = null; this.branch = null; this.ahead = 0; this.behind = 0; this.hasUpstream = false;
     this.stashCount = 0; this.viewMode = "changes"; this.commits = []; this.selectedCommit = null;
-    this.notice = null; this.confirmDiscard = null; this.confirmDiscardUntil = 0;
+    this.notice = null; this.confirmDiscard = null; this.confirmDiscardUntil = 0; this.spinUntil = 0;
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
       const hadMessage = Boolean(this.message.trim());
@@ -161,6 +161,10 @@ export default class Changes extends View {
     if (this.confirmDiscard && Date.now() >= this.confirmDiscardUntil) {
       this.confirmDiscard = null;
       this.confirmDiscardUntil = 0;
+      changed = true;
+    }
+    if (this.spinUntil && Date.now() >= this.spinUntil) {
+      this.spinUntil = 0;
       changed = true;
     }
     if (changed) cx.notify();
@@ -582,6 +586,34 @@ export default class Changes extends View {
     };
   }
 
+  renderRefreshButton(canSync, t) {
+    const spinning = Boolean(this.loading || this.busy || (this.spinUntil && Date.now() < this.spinUntil));
+    const idleColor = canSync ? t.foreground : t.dim;
+    const icon = spinning
+      ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.foreground).spin(700)
+      : div().text_size(12).text_color(idleColor).child("↻");
+    return h_flex()
+      .id("git-refresh")
+      .w(20)
+      .h(20)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(0)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.raised)
+      .tooltip("Refresh")
+      .when(canSync, el => el.cursor_pointer().hover(s => s.opacity(0.88)))
+      .on_click((_e, cx) => {
+        if (!canSync) return;
+        this.spinUntil = Date.now() + 600;
+        this.refresh(cx, true);
+        cx.notify();
+      })
+      .child(icon);
+  }
+
   renderSyncBar(t) {
     const canSync = Boolean(this.root && !this.busy && !this.loading);
     const { fetchLabel, pullLabel, pushLabel, stashLabel, popLabel } = this.syncBarLabels();
@@ -598,7 +630,6 @@ export default class Changes extends View {
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.branch ?? ""))
       .when(canStash || this.action === "stash", el => el.child(this.syncButton("git-stash", stashLabel, canStash, false, (_e, cx) => this.stashChanges(cx), t)))
       .when(canPop || this.action === "pop", el => el.child(this.syncButton("git-pop", popLabel, canPop, false, (_e, cx) => this.popStash(cx), t)))
-      .child(this.syncButton("git-refresh", "↻", canSync, false, (_e, cx) => this.refresh(cx, true), t))
       .child(this.syncButton("git-fetch", fetchLabel, canSync, false, (_e, cx) => this.fetchRepo(cx), t))
       .child(this.syncButton("git-pull", pullLabel, canSync, this.behind > 0, (_e, cx) => this.pullRepo(cx), t))
       .child(this.syncButton("git-push", pushLabel, canSync, this.ahead > 0, (_e, cx) => this.pushRepo(cx), t));
@@ -628,10 +659,7 @@ export default class Changes extends View {
   }
 
   renderHeader(t, bare, add, del) {
-    const hasFiles = this.files.length > 0;
-    const allStaged = hasFiles && this.files.every(f => f.staged);
-    const bulkLabel = allStaged ? "− All" : "+ All";
-    const bulkAction = (_e, cx) => allStaged ? this.unstageAll(cx) : this.stageAll(cx);
+    const canSync = Boolean(this.root && !this.busy && !this.loading);
     return h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(6).items_center()
       .when(bare, el => el.text_size(12.5))
       .when(!bare, el => el.border_b(1).border_color(t.border))
@@ -640,11 +668,25 @@ export default class Changes extends View {
       .when(this.viewMode === "changes", el => el
         .child(div().px(5).py(1).rounded(0).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length}`)))
       .child(div().flex_1())
-      .when(this.viewMode === "changes" && hasFiles && !this.busy, el => el
-        .child(this.syncButton("git-stage-all", bulkLabel, true, false, bulkAction, t)))
       .when(this.viewMode === "changes", el => el
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`))
-        .child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)));
+        .child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
+      .child(this.renderRefreshButton(canSync, t));
+  }
+
+  renderListSubheader(t) {
+    const count = this.files.length;
+    const allStaged = count > 0 && this.files.every(f => f.staged);
+    const bulkLabel = allStaged ? "− All" : "+ All";
+    const bulkAction = (_e, cx) => allStaged ? this.unstageAll(cx) : this.stageAll(cx);
+    const noun = count === 1 ? "file" : "files";
+    return h_flex().h(24).flex_none().px(14).gap(6).items_center().border_t(1).border_color(t.border).bg(t.raised)
+      .child(div().flex_1().text_size(10.5).text_color(t.dim).child(`${count} ${noun}`))
+      .when(!this.busy, el => el
+        .child(div().id("git-stage-all").px(6).h(17).flex().items_center().rounded(0).cursor_pointer()
+          .text_size(10.5).text_color(t.muted).hover(s => s.text_color(t.foreground))
+          .on_click(bulkAction)
+          .child(bulkLabel)));
   }
 
   renderHistoryRow(c, t) {
@@ -740,6 +782,7 @@ export default class Changes extends View {
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(this.renderHeader(t, bare, add, del))
+      .when(!isHistory && this.files.length > 0, el => el.child(this.renderListSubheader(t)))
       .child(div().flex_1().min_h(44).max_h(listCount * 28 + 12).relative().border_b(1).border_color(t.border)
         .child(v_flex().id("changes-list").absolute().inset_0().overflow_y_scroll().p(6)
           .children(listItems)
