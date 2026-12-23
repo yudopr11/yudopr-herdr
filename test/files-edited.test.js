@@ -26,7 +26,7 @@ registerHooks({
   },
 });
 
-const { default: Files } = await import("../mods/files-edited/main.js");
+const { default: Files, branchMenuLayout } = await import("../mods/files-edited/main.js");
 const { default: FilesMenu } = await import("../mods/files-menu/main.js");
 
 const menuBus = globalThis[Symbol.for("herdr.filesMenu.v1")];
@@ -450,5 +450,27 @@ describe("Files + FilesMenu integration", () => {
     // Second click within timeout discards
     f.handleBackClick(cx);
     assert.equal(f.file, null);
+  });
+
+  it("sizes branch menu for single branch, multi-line git errors, and overflow scrolling", () => {
+    assert.deepEqual(
+      branchMenuLayout({ branchCount: 1, branchError: null, branchLoading: false }),
+      { height: 35, scrollable: false, showLoading: false, showEmpty: false },
+    );
+
+    const err = [
+      "error: Your local changes to the following files would be overwritten by checkout:",
+      "a.txt",
+      "b.txt",
+      "Please commit your changes or stash them before you switch branches.",
+      "Aborting",
+    ].join("\n");
+    const withErr = branchMenuLayout({ branchCount: 2, branchError: err, branchLoading: false });
+    assert.equal(withErr.height, 2 * 26 + (5 * 18 + 8) + 9);
+    assert.equal(withErr.scrollable, true);
+
+    const overflow = branchMenuLayout({ branchCount: 20, branchError: null, branchLoading: false });
+    assert.equal(overflow.height, 360);
+    assert.equal(overflow.scrollable, true);
   });
 });

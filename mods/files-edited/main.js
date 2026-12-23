@@ -78,6 +78,22 @@ const key = () => JSON.stringify(location());
 const under = (root, path) => `${/[\\/]$/.test(root) ? root : root + "/"}${path}`;
 const normPath = p => p.replaceAll("\\", "/").replace(/\/+$/, "").replace(/^([A-Z]):\//, (_m, d) => `${d.toLowerCase()}:/`);
 
+export function branchMenuLayout({ branchCount, branchError, branchLoading }) {
+  const showLoading = branchLoading && !branchCount;
+  const showEmpty = !branchLoading && !branchCount && !branchError;
+  const errorH = branchError ? branchError.split(/\r?\n/).length * 18 + 8 : 0;
+  const statusH = showLoading || showEmpty ? 24 : 0;
+  const rowsH = branchCount * 26 + errorH + statusH;
+  const maxH = 360;
+  const contentH = Math.max(34, rowsH + 9);
+  return {
+    height: Math.min(contentH, maxH),
+    scrollable: contentH > maxH || Boolean(branchError),
+    showLoading,
+    showEmpty,
+  };
+}
+
 const markForEntry = xy => {
   if (xy === "??") return "U";
   if (xy.includes("U") || xy === "AA" || xy === "DD") return "C";
@@ -1661,15 +1677,12 @@ export default class Files extends View {
   }
 
   renderBranchMenu(t) {
-    const showLoading = this.branchLoading && !this.branches.length;
-    const showEmpty = !this.branchLoading && !this.branches.length && !this.branchError;
-    const rowsH = this.branches.length * 26
-      + (this.branchError ? 24 : 0)
-      + (showLoading || showEmpty ? 24 : 0);
-    const maxH = 360;
-    const contentH = Math.max(34, rowsH + 9);
-    const scrollable = contentH > maxH;
-    return v_flex().id("files-branch-menu").flex_none().h(Math.min(contentH, maxH)).when(scrollable, el => el.overflow_y_scrollbar()).px(6).py(4).border_b(1).border_color(t.border).bg(t.background)
+    const { height, scrollable, showLoading, showEmpty } = branchMenuLayout({
+      branchCount: this.branches.length,
+      branchError: this.branchError,
+      branchLoading: this.branchLoading,
+    });
+    return v_flex().id("files-branch-menu").flex_none().h(height).when(scrollable, el => el.overflow_y_scrollbar()).px(6).py(4).border_b(1).border_color(t.border).bg(t.background)
       .when(Boolean(this.branchError), el => el.child(div().px(8).py(4).text_size(11).text_color(t.ansi1).child(this.branchError)))
       .when(showLoading, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("Loading branches…")))
       .children(this.branches.map(name => {
