@@ -63,8 +63,24 @@ export default class FilesMenu extends View {
     if (p.overlay) closeOverlay(p.overlay);
   }
 
+  previewMenuItems(data) {
+    const items = [];
+    if (data.hasSelection) {
+      items.push({ id: "copy-sel", label: "Copy", run: actionCx => data.onCopySelection(actionCx) });
+    }
+    items.push({ id: "copy-all", label: "Copy All", run: actionCx => data.onCopyAll(actionCx) });
+    if (data.onSelectAll) {
+      items.push({ id: "select-all", label: "Select All", run: actionCx => data.onSelectAll(actionCx) });
+    }
+    items.push({ sep: true });
+    items.push({ id: "copy-abs", label: "Copy Path", run: actionCx => data.onCopyPath(false, actionCx) });
+    items.push({ id: "copy-rel", label: "Copy Relative Path", run: actionCx => data.onCopyPath(true, actionCx) });
+    return items;
+  }
+
   menuItems(data) {
     if (!data) return [];
+    if (data.preview) return this.previewMenuItems(data);
     if (data.empty) {
       return [
         { id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) },

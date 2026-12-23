@@ -145,6 +145,62 @@ async function windowsDirectory(path, on) {
   return Array.isArray(result) ? result : [result];
 }
 
+async function windowsDirectories(paths, on) {
+  const literals = paths.map(p => `'${psQuote(p)}'`).join(",");
+  const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $out = @(); foreach ($p in @(${literals})) { try { $items = @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { $_.Name -ne '.git' -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.LinkType -ne 'Junction')) } | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }); $out += ,@{ ok=$true; items=$items } } catch [System.UnauthorizedAccessException] { $out += ,@{ ok=$true; items=@() } } catch { $out += ,@{ ok=$false; err=$_.Exception.Message } } }; ConvertTo-Json -InputObject $out -Depth 4 -Compress`;
+  const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list folders");
+  let result = [];
+  try { result = JSON.parse(r.stdout || "[]"); }
+  catch { return paths.map(() => ({ ok: true, items: [] })); }
+  return Array.isArray(result) ? result : [result];
+}
+
+function parsePosixDirectories(stdout, count) {
+  const fields = stdout.split("\0");
+  const results = [];
+  let pos = 0;
+  for (let i = 0; i < count; i++) {
+    const tag = fields[pos++];
+    if (tag === "E") {
+      const err = fields[pos++] || "Cannot list this folder";
+      pos++;
+      results.push({ ok: false, err });
+      continue;
+    }
+    if (tag !== "O") {
+      results.push({ ok: false, err: "Cannot list this folder" });
+      continue;
+    }
+    const items = [];
+    while (pos < fields.length) {
+      const kind = fields[pos++];
+      if (!kind) break;
+      const name = fields[pos++] ?? "";
+      items.push({ name, dir: kind === "d" });
+    }
+    results.push({ ok: true, items });
+  }
+  return results;
+}
+
+async function posixDirectories(paths, on) {
+  const script = 'for dir in "$@"; do if [ ! -d "$dir" ]; then printf "E\\0Cannot list this folder\\0\\0"; continue; fi; printf "O\\0"; n=0; for p in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; printf "\\0"; done';
+  let r;
+  try { r = await exec("sh", ["-c", script, "files", ...paths], { on }); }
+  catch (e) {
+    if (on && isMissingSh(e)) return windowsDirectories(paths, on);
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list folders");
+  return parsePosixDirectories(r.stdout, paths.length);
+}
+
+async function directories(paths, on) {
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectories(paths, on);
+  return posixDirectories(paths, on);
+}
+
 async function directory(path, on) {
   if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory(path, on);
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
@@ -188,12 +244,11 @@ export default class Files extends View {
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
 
-  flushPending(cx) {
-    if (this.pendingVisit || key() !== this.context?.key) {
-      this.pendingVisit = false;
-      this.refresh(cx);
-      return true;
-    }
+  hasPendingWork() {
+    return Boolean(this.pendingVisit || this.notice || this.noticeDirty || this.pendingAction || this.pendingDelete);
+  }
+
+  flushNotice(cx) {
     if (this.notice && Date.now() >= this.notice.until) {
       this.notice = null;
       this.noticeDirty = false;
@@ -202,6 +257,16 @@ export default class Files extends View {
       this.noticeDirty = false;
       cx.notify();
     }
+  }
+
+  flushPending(cx, checkLocation = false) {
+    if (!this.hasPendingWork() && !checkLocation) return false;
+    if (this.pendingVisit || (checkLocation && key() !== this.context?.key)) {
+      this.pendingVisit = false;
+      this.refresh(cx);
+      return true;
+    }
+    this.flushNotice(cx);
     if (this.pendingAction && !this.deleting) {
       const action = this.pendingAction;
       this.pendingAction = null;
@@ -224,8 +289,17 @@ export default class Files extends View {
       "rename": () => this.renameItem(action.path, action.name, cx),
       "open": () => this.show(action.path, cx),
       "toggle": () => this.toggle(action.path, cx),
+      "select-all": () => this.selectAllPreview(cx),
     };
     map[action.kind]?.();
+  }
+
+  selectAllPreview(cx) {
+    if (!this.code) return;
+    const text = this.code.value();
+    this.code.focus();
+    this.code.set_selected_range({ start: 0, end: text.length });
+    cx.notify();
   }
 
   showNotice(text, level = "success", durationMs = 1500) {
@@ -234,7 +308,7 @@ export default class Files extends View {
   }
 
   refreshIfDue(cx) {
-    if (this.flushPending(cx)) return;
+    if (this.flushPending(cx, true)) return;
     const active = window()?.active !== false, context = this.context;
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
@@ -270,6 +344,13 @@ export default class Files extends View {
     return this.context === context && key() === context.key;
   }
 
+  storeFolderEntries(path, entries, context) {
+    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
+    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+  }
+
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
     let entries;
@@ -284,10 +365,32 @@ export default class Files extends View {
       }
       throw e;
     }
-    if (!this.current(context) || (path && !this.folders.has(path))) return;
-    const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
-    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
-    if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+    this.storeFolderEntries(path, entries, context);
+  }
+
+  async loadFoldersBatch(targets, context) {
+    if (targets.length <= 1) {
+      if (targets.length === 1) await this.loadFolder(targets[0], context);
+      return;
+    }
+    const { on, cwd: root } = context;
+    const fullPaths = targets.map(p => p ? under(root, p) : root);
+    const results = await directories(fullPaths, on);
+    if (!this.current(context)) return;
+    for (let i = 0; i < targets.length; i++) {
+      const path = targets[i], res = results[i];
+      if (!res?.ok) {
+        if (!path) throw new Error(res?.err || "Cannot list this folder");
+        this.folders.delete(path);
+        this.entries.delete(path);
+        notify({ title: "Cannot open folder", body: String(res?.err || "Cannot list this folder").split(/\r?\n/)[0], level: "warning", timeout: 3000 });
+        continue;
+      }
+      let items = [];
+      if (Array.isArray(res.items)) items = res.items;
+      else if (res.items) items = [res.items];
+      this.storeFolderEntries(path, items, context);
+    }
   }
 
   resetForVisit(next, cwd, on, cx) {
@@ -367,12 +470,14 @@ export default class Files extends View {
   }
 
   prepareRefreshRequest(context, visiting, now) {
+    const hadDirty = context.dirtyAt > 0;
     if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
     const request = {
       after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
       visiting,
       urgent: visiting || context.catchUp,
       allowInactive: visiting,
+      dirty: hadDirty || visiting || context.catchUp,
     };
     context.catchUp = false;
     context.pollAt = context.watchAt = now + 10000;
@@ -383,9 +488,12 @@ export default class Files extends View {
     try {
       this.watch(cwd, context, cx);
       const dirtyAtListing = context.dirtyAt;
-      const targets = ["", ...this.folders];
-      await Promise.all(targets.map(path => this.loadFolder(path, context)));
-      if (!this.current(context)) return;
+      const idleWatchedPoll = Boolean(context.watch) && !request.dirty && this.entries.has("");
+      if (!idleWatchedPoll) {
+        const targets = ["", ...this.folders];
+        await this.loadFoldersBatch(targets, context);
+        if (!this.current(context)) return;
+      }
       const git = await this.loadGitState(cwd, on, request, context, dirtyAtListing, cx);
       if (!git || !this.current(context)) return;
       if (context.dirtyAt <= git.covered) context.dirtyAt = 0;
@@ -394,7 +502,7 @@ export default class Files extends View {
       this.branch = git.branch;
       this.repoRoot = git.repoRoot;
       this.error = null;
-      this.refreshOpenFile(context, cwd, on, cx);
+      if (!idleWatchedPoll) this.refreshOpenFile(context, cwd, on, cx);
     } catch (e) {
       if (this.current(context)) this.error = String(e);
     } finally {
@@ -1210,6 +1318,7 @@ export default class Files extends View {
     this.fileError = null;
     this.mdText = null;
     this.mdRaw = false;
+    this.mdSelection = "";
     this.imageSrc = null;
     this.imageMeta = null;
     this.imageStamp = null;
@@ -1473,6 +1582,48 @@ export default class Files extends View {
       .when(!this.branchLoading && !this.branches.length && !this.branchError, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("No local branches")));
   }
 
+  getPreviewSelection() {
+    if (this.mdText !== null && !this.mdRaw) {
+      return { selected: this.mdSelection || "", full: this.mdText, canSelectAll: false };
+    }
+    if (!this.code) return { selected: "", full: "", canSelectAll: false };
+    const full = this.code.value();
+    const range = this.code.selected_range?.();
+    const start = range ? Math.min(range.start, range.end) : 0;
+    const end = range ? Math.max(range.start, range.end) : 0;
+    return { selected: end > start ? full.slice(start, end) : "", full, canSelectAll: true };
+  }
+
+  handlePreviewRightClick(event, cx) {
+    if (!this.file) return;
+    const { selected, full, canSelectAll } = this.getPreviewSelection();
+    if (!full && !selected) return;
+    const path = this.file;
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    menuBus.set(token, {
+      preview: true,
+      hasSelection: Boolean(selected),
+      onCopySelection: actionCx => {
+        actionCx.write_to_clipboard(selected);
+        this.showNotice("Copied", "success", 1200);
+      },
+      onCopyAll: actionCx => {
+        actionCx.write_to_clipboard(full);
+        this.showNotice("Copied file", "success", 1200);
+      },
+      onSelectAll: canSelectAll ? () => {
+        this.pendingAction = { kind: "select-all" };
+      } : null,
+      onCopyPath: (relative, actionCx) => {
+        actionCx.write_to_clipboard(relative ? path : this.absPath(path));
+        this.showNotice(relative ? "Copied rel path" : "Copied path", "success", 1400);
+      },
+    });
+    const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
+    openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
+    cx.stop_propagation();
+  }
+
   renderPreview(font, t) {
     if (this.imageSrc && !this.imageRaw) {
       return v_flex().id("files-img-view").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10).items_center()
@@ -1482,10 +1633,14 @@ export default class Files extends View {
     }
     if (this.mdText !== null && !this.mdRaw) {
       return v_flex().id("files-md-view").flex_1().min_h(0).overflow_y_scrollbar().p(14)
-        .child(TextView.markdown("files-md", this.mdText));
+        .on_mouse_down("right", (e, cx) => this.handlePreviewRightClick(e, cx))
+        .child(TextView.markdown("files-md", this.mdText).selectable(true).on_selection_change(sel => {
+          this.mdSelection = sel?.text ?? "";
+        }));
     }
     if (this.code) {
       return v_flex().id("files-editor-wrap").flex_1().min_h(0)
+        .on_mouse_down("right", (e, cx) => this.handlePreviewRightClick(e, cx))
         .on_key_down((e, cx) => {
           const mod = e.modifiers ?? {};
           if (e.key === "s" && (mod.control || mod.platform)) {

@@ -219,18 +219,20 @@ export default class Changes extends View {
     this.error = null; this.note = null; this.notice = null;
     this.closed = false; this.limited = false;
     this.branch = null; this.ahead = 0; this.behind = 0; this.hasUpstream = false;
-    this.stashCount = 0; this.commits = []; this.selectedCommit = null;
+    this.stashCount = 0; this.commits = []; this.commitsLoaded = false; this.selectedCommit = null;
     this.confirmDiscard = null; this.confirmDiscardUntil = 0;
     this.loading = false;
   }
 
   prepareRequest(context, visiting, force, now) {
+    const hadDirty = context.dirtyAt > 0;
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
       after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
       visiting,
       urgent: force || visiting || context.catchUp,
       allowInactive: force || visiting,
+      dirty: hadDirty || force || visiting || context.catchUp,
     };
     context.catchUp = false;
     context.pollAt = context.watchAt = now + 10000;
@@ -259,42 +261,70 @@ export default class Changes extends View {
     return this.open ? context : null;
   }
 
+  async resolveRepoRoot(cwd, on, context) {
+    if (context.repoRoot !== undefined) return context.repoRoot;
+    const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+    if (!this.current(context)) return undefined;
+    context.repoRoot = top.code === 0 ? top.stdout.trim() : null;
+    return context.repoRoot;
+  }
+
+  applySyncInfo(syncInfo) {
+    this.branch = syncInfo.branch;
+    this.ahead = syncInfo.ahead;
+    this.behind = syncInfo.behind;
+    this.hasUpstream = syncInfo.hasUpstream;
+    this.stashCount = syncInfo.stashCount;
+    if (syncInfo.commits !== undefined) {
+      this.commits = syncInfo.commits;
+      this.commitsLoaded = true;
+    } else {
+      this.commitsLoaded = false;
+    }
+  }
+
+  async applyStatusEntries(root, on, git, statusStdout, resolvedSync, context) {
+    this.applySyncInfo(resolvedSync);
+    const entries = statusStdout.split("\0").filter(Boolean);
+    const shown = entries.slice(0, 1000);
+    const tracked = shown.some(entry => !entry.startsWith("??"));
+    const hasHead = resolvedSync.hasHead;
+    const stats = parseNumstat(await loadNumstats(git, tracked, hasHead));
+    const files = parseStatusFiles(shown, stats);
+    if (!this.current(context)) return;
+    if (this.applyRefreshState(root, on, hasHead, files, entries.length > 1000, context)) {
+      try { await this.load(this.open, context); }
+      catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
+    }
+  }
+
+  async refreshRepo(root, on, request, context, cx) {
+    const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+    this.watch(root, context, cx);
+    const idleWatchedPoll = Boolean(context.watch) && !request.dirty && context.lastStdout !== undefined;
+    const scanPromise = repoStatus(root, on, request, cx, () => this.context === context);
+    const syncPromise = idleWatchedPoll ? Promise.resolve(null) : this.loadSyncInfo(git, this.viewMode === "history");
+    const [syncInfo, scan] = await Promise.all([syncPromise, scanPromise]);
+    if (!scan || !this.current(context)) return;
+    this.applyScanMeta(scan, request, context);
+    const statusStdout = scan.status.stdout;
+    if (idleWatchedPoll && statusStdout === context.lastStdout) return;
+    context.lastStdout = statusStdout;
+    const resolvedSync = syncInfo ?? await this.loadSyncInfo(git, this.viewMode === "history");
+    if (!this.current(context)) return;
+    await this.applyStatusEntries(root, on, git, statusStdout, resolvedSync, context);
+  }
+
   async performRefresh(cwd, on, request, context, cx) {
     try {
-      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-      if (!this.current(context)) return;
-      if (top.code !== 0) {
+      const root = await this.resolveRepoRoot(cwd, on, context);
+      if (root === undefined || !this.current(context)) return;
+      if (!root) {
         this.root = null; this.files = []; this.setLines([]); this.open = null;
         this.error = "Not a git repository";
         return;
       }
-      const root = top.stdout.trim();
-      const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
-      this.watch(root, context, cx);
-      const [syncInfo, scan] = await Promise.all([
-        this.loadSyncInfo(git),
-        repoStatus(root, on, request, cx, () => this.context === context),
-      ]);
-      if (!scan || !this.current(context)) return;
-      this.branch = syncInfo.branch;
-      this.ahead = syncInfo.ahead;
-      this.behind = syncInfo.behind;
-      this.hasUpstream = syncInfo.hasUpstream;
-      this.stashCount = syncInfo.stashCount;
-      this.commits = syncInfo.commits;
-      this.applyScanMeta(scan, request, context);
-      const entries = scan.status.stdout.split("\0").filter(Boolean);
-      const shown = entries.slice(0, 1000);
-      const tracked = shown.some(entry => !entry.startsWith("??"));
-      const headCheck = tracked ? await git(["rev-parse", "--verify", "HEAD"]) : null;
-      const hasHead = headCheck?.code === 0;
-      const stats = parseNumstat(await loadNumstats(git, tracked, hasHead));
-      const files = parseStatusFiles(shown, stats);
-      if (!this.current(context)) return;
-      if (this.applyRefreshState(root, on, hasHead, files, entries.length > 1000, context)) {
-        try { await this.load(this.open, context); }
-        catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
-      }
+      await this.refreshRepo(root, on, request, context, cx);
     } catch (e) {
       if (this.current(context)) this.error = String(e);
     } finally {
@@ -346,8 +376,14 @@ export default class Changes extends View {
 
   setLines(lines) {
     this.rows = diffRows(lines);
-    this.longest = Math.max(0, ...this.rows.map(row => displayColumns(row.text)));
-    this.gutterChars = Math.max(4, String(Math.max(0, ...this.rows.map(row => row.number ?? 0))).length);
+    let longest = 0, maxNum = 0;
+    for (const row of this.rows) {
+      const cols = displayColumns(row.text);
+      if (cols > longest) longest = cols;
+      if (row.number && row.number > maxNum) maxNum = row.number;
+    }
+    this.longest = longest;
+    this.gutterChars = Math.max(4, String(maxNum).length);
   }
 
   pick(path, cx) {
@@ -362,25 +398,30 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  async loadSyncInfo(git) {
-    const [headRes, countRes, stashRes, logRes] = await Promise.all([
+  async loadCommitsList(git) {
+    const logRes = await git(["log", "-n", "20", "--pretty=format:%H%x09%h%x09%s%x09%ar"]).catch(() => null);
+    if (logRes?.code !== 0) return [];
+    return logRes.stdout.split(/\r?\n/).filter(Boolean).map(line => {
+      const [hash, short, subject, ago] = line.split("\t");
+      return { hash, short, subject, ago };
+    });
+  }
+
+  async loadSyncInfo(git, includeCommits = false) {
+    const [headRes, countRes, stashRes, commits] = await Promise.all([
       git(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => null),
       git(["rev-list", "--left-right", "--count", "@{u}...HEAD"]).catch(() => null),
       git(["stash", "list"]).catch(() => null),
-      git(["log", "-n", "20", "--pretty=format:%H%x09%h%x09%s%x09%ar"]).catch(() => null),
+      includeCommits ? this.loadCommitsList(git) : Promise.resolve(undefined),
     ]);
-    const rawBranch = headRes?.code === 0 ? headRes.stdout.trim() : "";
+    const hasHead = headRes?.code === 0;
+    const rawBranch = hasHead ? headRes.stdout.trim() : "";
     const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
     const stashCount = stashRes?.code === 0 ? stashRes.stdout.split(/\r?\n/).filter(Boolean).length : 0;
-    const commits = logRes?.code === 0
-      ? logRes.stdout.split(/\r?\n/).filter(Boolean).map(line => {
-          const [hash, short, subject, ago] = line.split("\t");
-          return { hash, short, subject, ago };
-        })
-      : [];
-    if (countRes?.code !== 0) return { branch, ahead: 0, behind: 0, hasUpstream: false, stashCount, commits };
+    if (countRes?.code !== 0) return { hasHead, branch, ahead: 0, behind: 0, hasUpstream: false, stashCount, commits };
     const [behindStr, aheadStr] = countRes.stdout.trim().split(/\s+/);
     return {
+      hasHead,
       branch,
       behind: Number(behindStr) || 0,
       ahead: Number(aheadStr) || 0,
@@ -479,14 +520,38 @@ export default class Changes extends View {
     this.runGitAction("pop", "Stash pop", [["stash", "pop"]], "Popped stash", cx);
   }
 
+  loadHistoryCommits(cx) {
+    if (!this.root) return;
+    const root = this.root, on = this.on, context = this.context;
+    const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+    cx.spawn(async cx => {
+      const commits = await this.loadCommitsList(git);
+      if (!this.current(context)) return;
+      this.commits = commits;
+      this.commitsLoaded = true;
+      if (this.viewMode === "history" && commits.length && !this.selectedCommit) {
+        this.pickCommit(commits[0].hash, cx);
+        return;
+      }
+      cx.notify();
+    });
+  }
+
   setViewMode(mode, cx) {
     if (this.viewMode === mode) return;
     this.viewMode = mode;
     this.note = null;
     this.setLines([]);
-    if (mode === "history" && this.commits.length && !this.selectedCommit) {
-      this.pickCommit(this.commits[0].hash, cx);
-      return;
+    if (mode === "history") {
+      if (!this.commitsLoaded) {
+        this.loadHistoryCommits(cx);
+        cx.notify();
+        return;
+      }
+      if (this.commits.length && !this.selectedCommit) {
+        this.pickCommit(this.commits[0].hash, cx);
+        return;
+      }
     }
     if (mode === "changes" && this.open) {
       const context = this.context;
