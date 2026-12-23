@@ -127,6 +127,10 @@ export function parseStatusFiles(shown, stats) {
   });
 }
 
+function gitActionArgs(args) {
+  return args.includes("--") ? ["--literal-pathspecs", ...args] : args;
+}
+
 export function discardCommands(file, hasHead) {
   const path = file.path;
   const xy = file.xy ?? "";
@@ -461,7 +465,7 @@ export default class Changes extends View {
     cx.spawn(async (cx) => {
       try {
         for (const args of commands) {
-          const r = await exec("git", ["--literal-pathspecs", ...args], { cwd: root, on });
+          const r = await exec("git", gitActionArgs(args), { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout || `${label} failed`).trim());
         }
         if (this.current(context)) {

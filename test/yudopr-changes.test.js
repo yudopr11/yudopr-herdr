@@ -111,4 +111,37 @@ describe("yudopr-changes runGitAction", () => {
       delete globalThis.__testHerdr;
     }
   });
+
+  it("omits --literal-pathspecs for commands without a file path separator like stash push -u", async () => {
+    const calls = [];
+    globalThis.__testHerdr = {
+      exec: async (cmd, args) => {
+        calls.push([cmd, args]);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    try {
+      const changes = new Changes();
+      changes.root = "D:\\Project\\demo";
+      changes.on = null;
+      changes.busy = false;
+      changes.loading = false;
+      changes.context = { key: JSON.stringify({ on: null }) };
+      changes.current = () => true;
+      changes.refresh = () => {};
+
+      let pending = Promise.resolve();
+      const cx = {
+        spawn: fn => { pending = fn(cx); },
+        notify: () => {},
+      };
+
+      changes.runGitAction("stash", "Stash", [["stash", "push", "-u"]], "Stashed", cx);
+      await pending;
+
+      assert.deepEqual(calls, [["git", ["stash", "push", "-u"]]]);
+    } finally {
+      delete globalThis.__testHerdr;
+    }
+  });
 });
