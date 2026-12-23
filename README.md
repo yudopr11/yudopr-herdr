@@ -22,6 +22,21 @@ All shipped Herdr files stay untouched; these are cloned/custom mods referenced 
 - `mods/yudopr-tabs/` — Cloned `sheet-tabs` mod with square tabs, no curved SVG connectors, and `35px` `+` button.
 - `mods/toast-edited/` — Archived copy of edited `toast` mod (not currently referenced by `yudopr.json`).
 
+## Apply with an Agent
+
+Paste this prompt into an AI coding agent (such as `pi` or any agent with terminal access) to install and activate the full theme, layout, and mods:
+
+> Clone `https://github.com/yudopr11/yudopr-herdr.git` (or use the local repo if already present) and apply it to my Herdr config (`~/.config/herdr-app`):
+> 1. Run `.\sync.ps1 -Direction push` on Windows (or copy `layouts/yudopr.json`, `themes/yulog-dark.json`, `themes/yulog-light.json`, and all folders under `mods/` into `~/.config/herdr-app/`, keeping any existing `gpui-kit.d.ts`, `herdr.d.ts`, `.preview/`, and `.state/`).
+> 2. Leave shipped Herdr files (`main`, `sheet-*`, `files`, `changes`, `frame/`) untouched.
+> 3. Run `herdr-app check` on each copied mod (`files-edited`, `files-menu`, `yudopr-changes`, `yudopr-pane`, `yudopr-side`, `yudopr-tabs`).
+> 4. Activate the layout with `herdr-app do layout.switch '{"name":"yudopr"}'` so the `yulog-dark` / `yulog-light` themes, sharp `0px` corners, and custom mods take effect.
+> 5. Report any errors from `herdr-app check` or `layout.error`.
+
+If you only want the **colors** without the custom layout or mods:
+
+> Copy `themes/yulog-dark.json` and `themes/yulog-light.json` from `https://github.com/yudopr11/yudopr-herdr.git` into `~/.config/herdr-app/themes/`, then select `yulog-dark` or `yulog-light` in Herdr's theme picker (or set `"theme": { "dark": "yulog-dark", "light": "yulog-light" }` in your cloned layout).
+
 ## Usage
 
 Pull latest changes from `~/.config/herdr-app` into this repo:
