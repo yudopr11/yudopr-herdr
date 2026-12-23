@@ -162,11 +162,25 @@ export default class FilesMenu extends View {
       .children(items.map(item => this.renderMenuItem(item, selectable, runItem, t)));
   }
 
+  deleteCopy(count, recycleBin) {
+    if (recycleBin) {
+      return {
+        heading: count > 1 ? `Move ${count} items to Recycle Bin?` : "Move to Recycle Bin?",
+        fallback: count === 1 ? "This item will be moved to the Recycle Bin." : `${count} items will be moved to the Recycle Bin.`,
+      };
+    }
+    return {
+      heading: count > 1 ? `Permanently delete ${count} items?` : "Permanently delete?",
+      fallback: count === 1 ? "This item will be permanently deleted." : `${count} items will be permanently deleted.`,
+    };
+  }
+
   renderConfirmDelete() {
     const t = theme();
     const data = this.payload();
     const count = data?.count ?? 0;
-    const detail = data?.preview ?? (count === 1 ? "This item will be moved to the Recycle Bin." : `${count} items will be moved to the Recycle Bin.`);
+    const { heading, fallback } = this.deleteCopy(count, data?.recycleBin !== false);
+    const detail = data?.preview ?? fallback;
     const confirm = actionCx => {
       const p = props() ?? {};
       const fn = data?.onDelete;
@@ -197,7 +211,7 @@ export default class FilesMenu extends View {
       .bg(t.popover)
       .text_size(12.5)
       .child(h_flex().items_center()
-        .child(div().flex_1().text_size(13.5).font_semibold().text_color(t.foreground).child(count > 1 ? `Move ${count} items to Recycle Bin?` : "Move to Recycle Bin?"))
+        .child(div().flex_1().text_size(13.5).font_semibold().text_color(t.foreground).child(heading))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(div().max_h(120).overflow_y_scrollbar().text_size(11.5).text_color(t.muted).child(detail))
       .child(h_flex().justify_end().gap(8).text_size(12)

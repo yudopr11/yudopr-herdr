@@ -75,7 +75,7 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
-const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+const under = (root, path) => `${/[\\/]$/.test(root) ? root : root + "/"}${path}`;
 const normPath = p => p.replaceAll("\\", "/").replace(/\/+$/, "").replace(/^([A-Z]):\//, (_m, d) => `${d.toLowerCase()}:/`);
 
 const markForEntry = xy => {
@@ -128,6 +128,8 @@ const formatBytes = bytes => {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
 const psQuote = s => s.replace(/['‘’‚‛]/g, "$&$&");
+const psPath = s => s.replaceAll("/", "\\");
+const isMissingSh = e => String(e).includes("cannot start sh: program not found");
 const PER_FOLDER = 500, TOTAL = 5000;
 
 async function windowsDirectory(path, on) {
@@ -522,6 +524,7 @@ export default class Files extends View {
     menuBus.set(token, {
       count: items.length,
       preview,
+      recycleBin: this.isWindowsLocal(),
       onDelete: () => this.queueDelete(items),
     });
     openOverlay({
@@ -629,20 +632,28 @@ export default class Files extends View {
     });
   }
 
+  async execCreateFile(full, on) {
+    const runPs = () => {
+      const q = psQuote(psPath(full));
+      const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${q}') { throw 'Already exists' }; New-Item -ItemType File -Path '${q}' | Out-Null`;
+      return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+    };
+    if (this.isWindowsLocal()) return runPs();
+    try {
+      return await exec("sh", ["-c", 'if [ -e "$1" ] || [ -L "$1" ]; then echo "Already exists" >&2; exit 1; fi; touch -- "$1"', "files-new", full], { on });
+    } catch (e) {
+      if (on && isMissingSh(e)) return runPs();
+      throw e;
+    }
+  }
+
   async createNewFile(parentDir, name, cx) {
     const rel = parentDir ? `${parentDir}/${name}` : name;
     const full = this.absPath(rel);
     const context = this.context, on = this.on;
     cx.spawn(async cx => {
       try {
-        let r;
-        if (this.isWindowsLocal()) {
-          const q = full.replace(/['‘’‚‛]/g, "$&$&");
-          const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${q}') { throw 'Already exists' }; New-Item -ItemType File -Path '${q}' | Out-Null`;
-          r = await exec("powershell", ["-NoProfile", "-Command", cmd], { on });
-        } else {
-          r = await exec("sh", ["-c", 'test ! -e "$1" && touch -- "$1"', "files-new", full], { on });
-        }
+        const r = await this.execCreateFile(full, on);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Create failed").trim());
         if (parentDir) this.folders.add(parentDir);
         this.selected = new Set([rel]);
@@ -660,13 +671,19 @@ export default class Files extends View {
   }
 
   async execRename(fullOld, fullNew, newName, on) {
-    if (this.isWindowsLocal()) {
-      const qOld = fullOld.replace(/['‘’‚‛]/g, "$&$&");
-      const qNew = newName.replace(/['‘’‚‛]/g, "$&$&");
+    const runPs = () => {
+      const qOld = psQuote(psPath(fullOld));
+      const qNew = psQuote(newName);
       const cmd = `$ErrorActionPreference='Stop'; Rename-Item -LiteralPath '${qOld}' -NewName '${qNew}'`;
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+    };
+    if (this.isWindowsLocal()) return runPs();
+    try {
+      return await exec("sh", ["-c", 'if [ -e "$2" ] || [ -L "$2" ]; then echo "Already exists" >&2; exit 1; fi; mv -- "$1" "$2"', "files-mv", fullOld, fullNew], { on });
+    } catch (e) {
+      if (on && isMissingSh(e)) return runPs();
+      throw e;
     }
-    return exec("sh", ["-c", 'mv -- "$1" "$2"', "files-mv", fullOld, fullNew], { on });
   }
 
   updateRenamedFolders(oldRel, newRel) {
@@ -780,6 +797,7 @@ export default class Files extends View {
     menuBus.set(token, {
       count: items.length,
       preview,
+      recycleBin: this.isWindowsLocal(),
       single: items.length === 1 ? { path, dir: entry.dir, open: this.folders.has(path) } : null,
       onOpen: () => { this.pendingAction = { kind: "open", path }; },
       onToggle: () => { this.pendingAction = { kind: "toggle", path }; },
@@ -803,15 +821,21 @@ export default class Files extends View {
   }
 
   async execDelete(targets, on) {
-    if (this.isWindowsLocal()) {
+    const runPs = () => {
       const calls = targets.map(p => {
-        const q = p.replace(/['‘’‚‛]/g, "$&$&");
+        const q = psQuote(psPath(p));
         return `if (Test-Path -LiteralPath '${q}' -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') }`;
       }).join("; ");
       const cmd = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; ${calls}`;
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+    };
+    if (this.isWindowsLocal()) return runPs();
+    try {
+      return await exec("sh", ["-c", 'rm -rf -- "$@"', "files-rm", ...targets], { on });
+    } catch (e) {
+      if (on && isMissingSh(e)) return runPs();
+      throw e;
     }
-    return exec("sh", ["-c", 'rm -rf -- "$@"', "files-rm", ...targets], { on });
   }
 
   pruneDeleted(items) {
@@ -843,7 +867,9 @@ export default class Files extends View {
           context.catchUp = true;
           context.dirtyAt = Date.now() + 1;
         }
-        const title = items.length === 1 ? "Moved to Recycle Bin" : `Moved ${items.length} to Recycle Bin`;
+        const noun = items.length === 1 ? "" : ` ${items.length}`;
+        let title = items.length === 1 ? "Deleted" : `Deleted ${items.length} items`;
+        if (this.isWindowsLocal()) title = items.length === 1 ? "Moved to Recycle Bin" : `Moved${noun} to Recycle Bin`;
         this.showNotice(title, "success", 1600);
         this.refresh(cx);
       } catch (e) {
