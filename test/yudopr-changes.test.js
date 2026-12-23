@@ -19,12 +19,19 @@ registerHooks({
 const { default: Changes, discardCommands, parseStatusFiles } = await import("../mods/yudopr-changes/main.js");
 
 describe("yudopr-changes parseStatusFiles & discardCommands", () => {
-  it("preserves raw xy status code on parsed files", () => {
-    const files = parseStatusFiles(["AD new-deleted.js", "M  mod.js", "?? temp.txt"], {});
+  it("preserves raw xy status code on parsed files and does not mark conflicts as staged", () => {
+    const files = parseStatusFiles(["AD new-deleted.js", "M  mod.js", "?? temp.txt", "UU conflict.js", "AA both.js"], {});
     assert.equal(files[0].xy, "AD");
+    assert.equal(files[0].staged, true);
     assert.equal(files[1].xy, "M ");
+    assert.equal(files[1].staged, true);
     assert.equal(files[2].xy, "??");
     assert.equal(files[2].fresh, true);
+    assert.equal(files[2].staged, false);
+    assert.equal(files[3].status, "U");
+    assert.equal(files[3].staged, false);
+    assert.equal(files[4].status, "U");
+    assert.equal(files[4].staged, false);
   });
 
   it("cleans untracked files and directories with -fd", () => {
@@ -34,12 +41,12 @@ describe("yudopr-changes parseStatusFiles & discardCommands", () => {
 
   it("unstages files without checkout when repo has no HEAD", () => {
     const cmds = discardCommands({ path: "first.js", xy: "A ", status: "A", fresh: false }, false);
-    assert.deepEqual(cmds, [["rm", "--cached", "--", "first.js"]]);
+    assert.deepEqual(cmds, [["rm", "--cached", "-f", "--", "first.js"]]);
   });
 
-  it("removes staged-then-deleted new files (AD) with rm --cached instead of failing checkout HEAD", () => {
+  it("removes staged-then-deleted new files (AD) with rm --cached -f instead of failing checkout HEAD", () => {
     const [file] = parseStatusFiles(["AD gone.js"], {});
-    assert.deepEqual(discardCommands(file, true), [["rm", "--cached", "--", "gone.js"]]);
+    assert.deepEqual(discardCommands(file, true), [["rm", "--cached", "-f", "--", "gone.js"]]);
   });
 
   it("resets and cleans newly added files (A , AM) when HEAD exists", () => {
@@ -143,5 +150,55 @@ describe("yudopr-changes runGitAction", () => {
     } finally {
       delete globalThis.__testHerdr;
     }
+  });
+
+  it("unstageAll refuses to run git reset HEAD during merge conflicts", () => {
+    const calls = [];
+    globalThis.__testHerdr = {
+      exec: async (cmd, args) => {
+        calls.push([cmd, args]);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    try {
+      const changes = new Changes();
+      changes.root = "D:\\Project\\demo";
+      changes.on = null;
+      changes.hasHead = true;
+      changes.files = parseStatusFiles(["UU conflict.js"], {});
+      changes.context = { key: JSON.stringify({ on: null }) };
+      changes.runGitAction = (_k, _l, cmds) => { calls.push(cmds); };
+
+      const cx = { notify: () => {} };
+      changes.unstageAll(cx);
+      assert.deepEqual(calls, []);
+      assert.match(changes.note ?? "", /conflict/i);
+    } finally {
+      delete globalThis.__testHerdr;
+    }
+  });
+
+  it("toggleStage in unborn repo uses rm --cached -f so edited staged files unstage", () => {
+    const calls = [];
+    const changes = new Changes();
+    changes.hasHead = false;
+    changes.runGitAction = (_k, _l, cmds) => { calls.push(cmds); };
+    const [file] = parseStatusFiles(["AM draft.js"], {});
+    changes.toggleStage(file, { notify: () => {} });
+    assert.deepEqual(calls, [[["rm", "--cached", "-f", "--", "draft.js"]]]);
+  });
+
+  it("applyStatusEntries does not overwrite commit diff while viewing History", async () => {
+    let loadedDiff = false;
+    const changes = new Changes();
+    changes.viewMode = "history";
+    changes.open = "a.js";
+    changes.setLines = () => {};
+    changes.current = () => true;
+    changes.load = async () => { loadedDiff = true; };
+    const syncInfo = { hasHead: true, branch: "main", ahead: 0, behind: 0, hasUpstream: false, stashCount: 0 };
+    const git = async () => ({ code: 0, stdout: "", stderr: "" });
+    await changes.applyStatusEntries("D:\\Repo", null, git, "M  a.js\0", syncInfo, { key: "k" });
+    assert.equal(loadedDiff, false);
   });
 });

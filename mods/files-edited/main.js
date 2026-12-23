@@ -284,9 +284,9 @@ export default class Files extends View {
 
   runPendingAction(action, cx) {
     const map = {
-      "new-file": () => this.createNewFile(action.dir, action.name, cx),
-      "new-folder": () => this.createNewFolder(action.dir, action.name, cx),
-      "rename": () => this.renameItem(action.path, action.name, cx),
+      "new-file": () => this.createNewFile(action.dir, action.name, cx, action.target),
+      "new-folder": () => this.createNewFolder(action.dir, action.name, cx, action.target),
+      "rename": () => this.renameItem(action.path, action.name, cx, action.target),
       "open": () => this.show(action.path, cx),
       "toggle": () => this.toggle(action.path, cx),
       "select-all": () => this.selectAllPreview(cx),
@@ -598,7 +598,7 @@ export default class Files extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const r = await exec("git", ["checkout", name], { cwd: root, on });
+        const r = await exec("git", ["switch", name], { cwd: root, on });
         if (!this.current(context)) return;
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot switch branch").trim());
         this.branch = name;
@@ -643,9 +643,19 @@ export default class Files extends View {
     return true;
   }
 
+  actionTarget() {
+    return { context: this.context, root: this.root, on: this.on, winLocal: this.isWindowsLocal() };
+  }
+
+  resolveTargetPath(rel, target) {
+    const full = under(target.root, rel);
+    return target.winLocal ? full.replaceAll("/", "\\") : full;
+  }
+
   openDeleteDialog() {
     const items = this.selectedList();
     if (!items.length) return;
+    const target = this.actionTarget();
     const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const preview = items.length <= 5
       ? items.join("\n")
@@ -653,8 +663,8 @@ export default class Files extends View {
     menuBus.set(token, {
       count: items.length,
       preview,
-      recycleBin: this.isWindowsLocal(),
-      onDelete: () => this.queueDelete(items),
+      recycleBin: target.winLocal,
+      onDelete: () => this.queueDelete(items, target),
     });
     openOverlay({
       mod: "files-menu",
@@ -666,9 +676,9 @@ export default class Files extends View {
     });
   }
 
-  queueDelete(items) {
+  queueDelete(items, target = this.actionTarget()) {
     if (!items?.length || this.deleting) return;
-    this.pendingDelete = items;
+    this.pendingDelete = { items, target };
     this.showNotice(`Deleting ${items.length === 1 ? items[0].split(/[\\/]/).pop() : items.length + " items"}…`, "info", 4000);
   }
 
@@ -746,10 +756,11 @@ export default class Files extends View {
     const items = this.selectedList();
     if (items.length !== 1) return;
     const path = items[0];
+    const target = this.actionTarget();
     const base = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
     const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     menuBus.set(token, {
-      onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName }; },
+      onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName, target }; },
     });
     openOverlay({
       mod: "files-menu",
@@ -761,13 +772,13 @@ export default class Files extends View {
     });
   }
 
-  async execCreateFile(full, on) {
+  async execCreateFile(full, on, winLocal = this.isWindowsLocal()) {
     const runPs = () => {
       const q = psQuote(psPath(full));
       const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${q}') { throw 'Already exists' }; New-Item -ItemType File -Path '${q}' | Out-Null`;
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
     };
-    if (this.isWindowsLocal()) return runPs();
+    if (winLocal) return runPs();
     try {
       return await exec("sh", ["-c", 'if [ -e "$1" ] || [ -L "$1" ]; then echo "Already exists" >&2; exit 1; fi; touch -- "$1"', "files-new", full], { on });
     } catch (e) {
@@ -776,15 +787,17 @@ export default class Files extends View {
     }
   }
 
-  async createNewFile(parentDir, name, cx) {
+  async createNewFile(parentDir, name, cx, target = this.actionTarget()) {
     const rel = parentDir ? `${parentDir}/${name}` : name;
-    const full = this.absPath(rel);
-    const context = this.context, on = this.on;
+    const full = this.resolveTargetPath(rel, target);
+    const { context, on } = target;
     cx.spawn(async cx => {
       try {
-        const r = await this.execCreateFile(full, on);
+        const r = await this.execCreateFile(full, on, target.winLocal);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Create failed").trim());
+        if (!this.current(context)) return;
         if (parentDir) this.folders.add(parentDir);
+        this.repoFiles = null;
         this.selected = new Set([rel]);
         this.anchor = rel;
         this.cursor = rel;
@@ -792,20 +805,20 @@ export default class Files extends View {
         this.showNotice(`Created ${name}`, "success", 1500);
         this.refresh(cx);
       } catch (e) {
-        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+        if (this.current(context)) this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
       } finally {
         cx.notify();
       }
     });
   }
 
-  async execCreateFolder(full, on) {
+  async execCreateFolder(full, on, winLocal = this.isWindowsLocal()) {
     const runPs = () => {
       const q = psQuote(psPath(full));
       const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${q}') { throw 'Already exists' }; New-Item -ItemType Directory -Path '${q}' | Out-Null`;
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
     };
-    if (this.isWindowsLocal()) return runPs();
+    if (winLocal) return runPs();
     try {
       return await exec("sh", ["-c", 'if [ -e "$1" ] || [ -L "$1" ]; then echo "Already exists" >&2; exit 1; fi; mkdir -p -- "$1"', "files-mkdir", full], { on });
     } catch (e) {
@@ -814,16 +827,18 @@ export default class Files extends View {
     }
   }
 
-  async createNewFolder(parentDir, name, cx) {
+  async createNewFolder(parentDir, name, cx, target = this.actionTarget()) {
     const rel = parentDir ? `${parentDir}/${name}` : name;
-    const full = this.absPath(rel);
-    const context = this.context, on = this.on;
+    const full = this.resolveTargetPath(rel, target);
+    const { context, on } = target;
     cx.spawn(async cx => {
       try {
-        const r = await this.execCreateFolder(full, on);
+        const r = await this.execCreateFolder(full, on, target.winLocal);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Create folder failed").trim());
+        if (!this.current(context)) return;
         if (parentDir) this.folders.add(parentDir);
         this.folders.add(rel);
+        this.repoFiles = null;
         this.selected = new Set([rel]);
         this.anchor = rel;
         this.cursor = rel;
@@ -831,21 +846,31 @@ export default class Files extends View {
         this.showNotice(`Created ${name}/`, "success", 1500);
         this.refresh(cx);
       } catch (e) {
-        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+        if (this.current(context)) this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
       } finally {
         cx.notify();
       }
     });
   }
 
-  async execRename(fullOld, fullNew, newName, on) {
+  async execRename(fullOld, fullNew, newName, on, winLocal = this.isWindowsLocal()) {
     const runPs = () => {
       const qOld = psQuote(psPath(fullOld));
       const qNew = psQuote(newName);
-      const cmd = `$ErrorActionPreference='Stop'; Rename-Item -LiteralPath '${qOld}' -NewName '${qNew}'`;
+      const oldBase = fullOld.split(/[\\/]/).pop() ?? "";
+      const caseOnly = oldBase !== newName && oldBase.toLowerCase() === newName.toLowerCase();
+      let cmd = `$ErrorActionPreference='Stop'; Rename-Item -LiteralPath '${qOld}' -NewName '${qNew}'`;
+      if (caseOnly) {
+        const tmp = `${newName}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const qTmp = psQuote(tmp);
+        const parent = fullOld.slice(0, Math.max(fullOld.lastIndexOf("\\"), fullOld.lastIndexOf("/")));
+        const sep = fullOld.includes("\\") ? "\\" : "/";
+        const qTmpFull = psQuote(psPath(`${parent}${sep}${tmp}`));
+        cmd = `$ErrorActionPreference='Stop'; Rename-Item -LiteralPath '${qOld}' -NewName '${qTmp}'; Rename-Item -LiteralPath '${qTmpFull}' -NewName '${qNew}'`;
+      }
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
     };
-    if (this.isWindowsLocal()) return runPs();
+    if (winLocal) return runPs();
     try {
       return await exec("sh", ["-c", 'if [ -e "$2" ] || [ -L "$2" ]; then echo "Already exists" >&2; exit 1; fi; mv -- "$1" "$2"', "files-mv", fullOld, fullNew], { on });
     } catch (e) {
@@ -864,19 +889,21 @@ export default class Files extends View {
     }
   }
 
-  async renameItem(oldRel, newName, cx) {
+  async renameItem(oldRel, newName, cx, target = this.actionTarget()) {
     const parent = oldRel.includes("/") ? oldRel.slice(0, oldRel.lastIndexOf("/")) : "";
     const newRel = parent ? `${parent}/${newName}` : newName;
     if (newRel === oldRel) return;
-    const fullOld = this.absPath(oldRel);
-    const fullNew = this.absPath(newRel);
-    const context = this.context, on = this.on;
+    const fullOld = this.resolveTargetPath(oldRel, target);
+    const fullNew = this.resolveTargetPath(newRel, target);
+    const { context, on } = target;
     cx.spawn(async cx => {
       try {
-        const r = await this.execRename(fullOld, fullNew, newName, on);
+        const r = await this.execRename(fullOld, fullNew, newName, on, target.winLocal);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Rename failed").trim());
+        if (!this.current(context)) return;
         this.updateRenamedFolders(oldRel, newRel);
         if (this.file === oldRel) this.file = newRel;
+        this.repoFiles = null;
         this.selected = new Set([newRel]);
         this.anchor = newRel;
         this.cursor = newRel;
@@ -884,7 +911,7 @@ export default class Files extends View {
         this.showNotice("Renamed", "success", 1400);
         this.refresh(cx);
       } catch (e) {
-        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
+        if (this.current(context)) this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3000);
       } finally {
         cx.notify();
       }
@@ -892,8 +919,8 @@ export default class Files extends View {
   }
 
   loadRepoFiles(cx) {
-    if (this.repoFiles || this.repoFilesLoading || !this.repoRoot) return;
-    const context = this.context, root = this.repoRoot, on = this.on;
+    if (this.repoFiles || this.repoFilesLoading || !this.repoRoot || !this.root) return;
+    const context = this.context, root = this.root, on = this.on;
     this.repoFilesLoading = true;
     cx.spawn(async cx => {
       try {
@@ -911,6 +938,7 @@ export default class Files extends View {
 
   openFilter(cx) {
     this.filterOpen = true;
+    this.repoFiles = null;
     this.loadRepoFiles(cx);
     this.filterInput.focus();
     cx.timer.after(40, () => this.filterInput?.focus());
@@ -1002,18 +1030,19 @@ export default class Files extends View {
     if (!entry.dir) {
       parentDir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
     }
+    const target = this.actionTarget();
     menuBus.set(token, {
       count: items.length,
       preview,
-      recycleBin: this.isWindowsLocal(),
+      recycleBin: target.winLocal,
       single: items.length === 1 ? { path, dir: entry.dir, open: this.folders.has(path) } : null,
       onOpen: () => { this.pendingAction = { kind: "open", path }; },
       onToggle: () => { this.pendingAction = { kind: "toggle", path }; },
-      onNewFile: name => { this.pendingAction = { kind: "new-file", dir: parentDir, name }; },
-      onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: parentDir, name }; },
-      onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName }; },
+      onNewFile: name => { this.pendingAction = { kind: "new-file", dir: parentDir, name, target }; },
+      onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: parentDir, name, target }; },
+      onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName, target }; },
       onCopy: relative => { this.pendingAction = { kind: "copy-paths", items, relative }; },
-      onDelete: () => this.queueDelete(items),
+      onDelete: () => this.queueDelete(items, target),
     });
     const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
     openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
@@ -1027,12 +1056,13 @@ export default class Files extends View {
     this.branchMenu = false;
     cx.notify();
     const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const target = this.actionTarget();
     menuBus.set(token, {
       count: 0,
       empty: true,
       single: null,
-      onNewFile: name => { this.pendingAction = { kind: "new-file", dir: "", name }; },
-      onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: "", name }; },
+      onNewFile: name => { this.pendingAction = { kind: "new-file", dir: "", name, target }; },
+      onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: "", name, target }; },
     });
     const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
     openOverlay({ mod: "files-menu", kind: "popup", at, frame: "none", props: { token } });
@@ -1052,18 +1082,27 @@ export default class Files extends View {
     cx.notify();
   }
 
-  async execDelete(targets, on) {
+  pruneNestedTargets(targets) {
+    const normalized = targets.map(p => p.replace(/[\\/]+$/, ""));
+    return targets.filter((raw, i) => {
+      const cur = normalized[i];
+      return !normalized.some((other, j) => j !== i && (cur.startsWith(other + "/") || cur.startsWith(other + "\\")));
+    });
+  }
+
+  async execDelete(targets, on, winLocal = this.isWindowsLocal()) {
+    const topTargets = this.pruneNestedTargets(targets);
     const runPs = () => {
-      const calls = targets.map(p => {
+      const calls = topTargets.map(p => {
         const q = psQuote(psPath(p));
-        return `if (Test-Path -LiteralPath '${q}' -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') }`;
+        return `if (Test-Path -LiteralPath '${q}' -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') } elseif (Test-Path -LiteralPath '${q}') { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${q}', 'OnlyErrorDialogs', 'SendToRecycleBin') }`;
       }).join("; ");
       const cmd = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; ${calls}`;
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
     };
-    if (this.isWindowsLocal()) return runPs();
+    if (winLocal) return runPs();
     try {
-      return await exec("sh", ["-c", 'rm -rf -- "$@"', "files-rm", ...targets], { on });
+      return await exec("sh", ["-c", 'rm -rf -- "$@"', "files-rm", ...topTargets], { on });
     } catch (e) {
       if (on && isMissingSh(e)) return runPs();
       throw e;
@@ -1082,30 +1121,39 @@ export default class Files extends View {
     }
   }
 
-  deleteSelected(items, cx) {
+  normalizeDeleteReq(req) {
+    if (req && !Array.isArray(req)) {
+      return { items: req.items, target: req.target ?? this.actionTarget() };
+    }
+    return { items: req, target: this.actionTarget() };
+  }
+
+  deleteNoticeTitle(count, winLocal) {
+    if (winLocal) return count === 1 ? "Moved to Recycle Bin" : `Moved ${count} to Recycle Bin`;
+    return count === 1 ? "Deleted" : `Deleted ${count} items`;
+  }
+
+  deleteSelected(req, cx) {
+    const { items, target } = this.normalizeDeleteReq(req);
     if (!items?.length || this.deleting) return;
-    const context = this.context, on = this.on;
-    const targets = items.map(p => this.absPath(p));
+    const { context, on, winLocal } = target;
+    const targets = items.map(p => this.resolveTargetPath(p, target));
     this.deleting = true;
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const r = await this.execDelete(targets, on);
+        const r = await this.execDelete(targets, on, winLocal);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Delete failed").trim());
+        if (!this.current(context)) return;
         this.pruneDeleted(items);
+        this.repoFiles = null;
         this.selected = new Set();
         this.anchor = null;
-        if (context) {
-          context.catchUp = true;
-          context.dirtyAt = Date.now() + 1;
-        }
-        const noun = items.length === 1 ? "" : ` ${items.length}`;
-        let title = items.length === 1 ? "Deleted" : `Deleted ${items.length} items`;
-        if (this.isWindowsLocal()) title = items.length === 1 ? "Moved to Recycle Bin" : `Moved${noun} to Recycle Bin`;
-        this.showNotice(title, "success", 1600);
+        if (context) { context.catchUp = true; context.dirtyAt = Date.now() + 1; }
+        this.showNotice(this.deleteNoticeTitle(items.length, winLocal), "success", 1600);
         this.refresh(cx);
       } catch (e) {
-        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3200);
+        if (this.current(context)) this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3200);
       } finally {
         if (this.context === context) this.deleting = false;
         cx.notify();
@@ -1382,8 +1430,9 @@ export default class Files extends View {
         await writeTextFile(targetPath, next, expected);
         if (this.file !== activeFile) return;
         this.fileOriginal = next;
-        this.fileDirty = false;
-        if (this.mdText !== null) this.mdText = next;
+        const current = this.code?.value() ?? next;
+        this.fileDirty = current !== next;
+        if (this.mdText !== null) this.mdText = current;
         if (this.context) {
           this.context.catchUp = true;
           this.context.dirtyAt = Date.now() + 1;
@@ -1572,7 +1621,15 @@ export default class Files extends View {
     return h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
       .when(bare, el => el.text_size(12.5))
       .when(!bare, el => el.border_b(1).border_color(t.border))
-      .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+      .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => {
+        if (this.fileDirty) {
+          this.showNotice("Unsaved changes — press Ctrl+S to save", "error", 2500);
+          cx.notify();
+          return;
+        }
+        this.show(null);
+        cx.notify();
+      }).child("←")))
       .child(title.child("Files"))
       .children(this.renderHeaderActions(t))
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(rightSize).text_color(this.fileDirty ? t.foreground : t.dim).child(this.fileDirty ? `● ${label}` : label));

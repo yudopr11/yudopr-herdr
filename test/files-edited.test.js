@@ -223,4 +223,152 @@ describe("Files + FilesMenu integration", () => {
     f.runPendingAction(f.pendingAction, cx);
     assert.equal(cx.clipboard.at(-1), "Title");
   });
+
+  it("queueDelete captures original root and machine so folder switch cannot delete wrong file", async () => {
+    const execCalls = [];
+    globalThis.__testHerdr.exec = async (cmd, args, opts) => {
+      execCalls.push({ cmd, args, opts });
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      const f = makeFiles({ root: "D:\\FolderA", selected: ["notes.txt"], visiblePaths: ["notes.txt"] });
+      f.context = { key: "A", cwd: "D:\\FolderA", on: undefined };
+      f.current = ctx => f.context === ctx;
+      f.refresh = () => {};
+      f.pendingDelete = null;
+      f.deleting = false;
+      f.entries = new Map();
+
+      f.queueDelete(["notes.txt"]);
+
+      // Simulate user switching terminal folder to FolderB before flushPending runs
+      f.context = { key: "B", cwd: "D:\\FolderB", on: "ssh:other" };
+      f.root = "D:\\FolderB";
+      f.on = "ssh:other";
+
+      let pending = Promise.resolve();
+      const cx = { spawn: fn => { pending = fn(cx); }, notify: () => {} };
+      f.deleteSelected(f.pendingDelete, cx);
+      await pending;
+
+      assert.equal(execCalls.length, 1);
+      assert.equal(execCalls[0].opts.on, undefined);
+      const joined = execCalls[0].args.join(" ");
+      assert.ok(joined.includes("FolderA"), `expected FolderA in ${joined}`);
+      assert.ok(!joined.includes("FolderB"), `unexpected FolderB in ${joined}`);
+    } finally {
+      delete globalThis.__testHerdr.exec;
+    }
+  });
+
+  it("saveFile keeps fileDirty true if user types while save is in flight", async () => {
+    let text = "v1";
+    let releaseSave;
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.file = "app.js";
+    f.fileOriginal = "v0";
+    f.fileDirty = true;
+    f.fileSaving = false;
+    f.fileTruncated = false;
+    f.code = { value: () => text };
+
+    globalThis.__testHerdr.writeTextFile = () => new Promise(resolve => { releaseSave = resolve; });
+    try {
+      let pending = Promise.resolve();
+      const cx = { spawn: fn => { pending = fn(cx); }, notify: () => {} };
+      f.saveFile(cx);
+      // User keeps typing while writeTextFile("v1") is still running
+      text = "v2";
+      releaseSave();
+      await pending;
+
+      assert.equal(f.fileOriginal, "v1");
+      assert.equal(f.fileDirty, true);
+    } finally {
+      delete globalThis.__testHerdr.writeTextFile;
+    }
+  });
+
+  it("execDelete guards each path with Test-Path and skips children of deleted folders", async () => {
+    const calls = [];
+    globalThis.__testHerdr.exec = async (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      const f = makeFiles({ root: "D:\\Project\\demo" });
+      await f.execDelete(["D:\\Project\\demo\\sub", "D:\\Project\\demo\\sub\\a.txt"], undefined, true);
+      assert.equal(calls.length, 1);
+      const script = calls[0].args[2];
+      assert.ok(script.includes("Test-Path -LiteralPath"), "should guard DeleteFile/DeleteDirectory with Test-Path");
+      assert.ok(!script.includes("sub\\a.txt"), "should prune child inside deleted folder");
+    } finally {
+      delete globalThis.__testHerdr.exec;
+    }
+  });
+
+  it("loadRepoFiles runs git ls-files in this.root (not repoRoot) so subfolder results open", async () => {
+    const calls = [];
+    globalThis.__testHerdr.exec = async (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { code: 0, stdout: "a.js\0sub/b.js\0", stderr: "" };
+    };
+    try {
+      const f = makeFiles({ root: "D:\\Repo\\packages\\app" });
+      f.repoRoot = "D:\\Repo";
+      f.repoFiles = null;
+      f.repoFilesLoading = false;
+      f.context = { key: "k", cwd: f.root, on: undefined };
+      f.current = ctx => f.context === ctx;
+      let pending = Promise.resolve();
+      const cx = { spawn: fn => { pending = fn(cx); }, notify: () => {} };
+      f.loadRepoFiles(cx);
+      await pending;
+      assert.equal(calls[0].opts.cwd, "D:\\Repo\\packages\\app");
+      assert.deepEqual(f.repoFiles, ["a.js", "sub/b.js"]);
+    } finally {
+      delete globalThis.__testHerdr.exec;
+    }
+  });
+
+  it("switchBranch uses git switch so a tag with the same name never detaches HEAD", async () => {
+    const calls = [];
+    globalThis.__testHerdr.exec = async (cmd, args) => {
+      calls.push([cmd, args]);
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      const f = makeFiles({ root: "D:\\Repo" });
+      f.repoRoot = "D:\\Repo";
+      f.branch = "main";
+      f.branchLoading = false;
+      f.context = { key: "k", cwd: "D:\\Repo", on: undefined };
+      f.current = ctx => f.context === ctx;
+      f.refresh = () => {};
+      let pending = Promise.resolve();
+      const cx = { spawn: fn => { pending = fn(cx); }, notify: () => {} };
+      f.switchBranch("v1.0", cx);
+      await pending;
+      assert.deepEqual(calls[0], ["git", ["switch", "v1.0"]]);
+    } finally {
+      delete globalThis.__testHerdr.exec;
+    }
+  });
+
+  it("execRename performs a two-step rename for case-only changes on Windows", async () => {
+    const calls = [];
+    globalThis.__testHerdr.exec = async (cmd, args) => {
+      calls.push([cmd, args]);
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      const f = makeFiles({ root: "D:\\Repo" });
+      await f.execRename("D:\\Repo\\docs", "D:\\Repo\\Docs", "Docs", undefined, true);
+      const script = calls[0][1][2];
+      const count = (script.match(/Rename-Item/g) || []).length;
+      assert.equal(count, 2, `expected two-step Rename-Item in: ${script}`);
+    } finally {
+      delete globalThis.__testHerdr.exec;
+    }
+  });
 });

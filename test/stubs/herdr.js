@@ -6,7 +6,9 @@ export const exec = async (...args) => {
   return { code: 0, stdout: "", stderr: "" };
 };
 export const readTextFile = async () => "";
-export const writeTextFile = async () => {};
+export const writeTextFile = async (...args) => {
+  if (globalThis.__testHerdr?.writeTextFile) return globalThis.__testHerdr.writeTextFile(...args);
+};
 export const watchFolder = () => ({ cancel() {} });
 export const theme = () => ({});
 export const settings = () => globalThis.__testHerdr?.settings ?? { wsl: false };

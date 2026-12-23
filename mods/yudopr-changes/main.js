@@ -121,9 +121,10 @@ function parseNumstat(results) {
 export function parseStatusFiles(shown, stats) {
   return shown.map((entry) => {
     const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
-    const staged = xy[0] !== " " && xy[0] !== "?";
+    const status = statusLetter(xy, fresh);
+    const staged = status !== "U" && xy[0] !== " " && xy[0] !== "?";
     const stat = stats[path] ?? { add: 0, del: 0 };
-    return { path, xy, status: statusLetter(xy, fresh), fresh, staged, ...stat };
+    return { path, xy, status, fresh, staged, ...stat };
   });
 }
 
@@ -135,8 +136,8 @@ export function discardCommands(file, hasHead) {
   const path = file.path;
   const xy = file.xy ?? "";
   if (file.fresh) return [["clean", "-fd", "--", path]];
-  if (!hasHead) return [["rm", "--cached", "--", path]];
-  if (xy === "AD" || xy === "DD") return [["rm", "--cached", "--", path]];
+  if (!hasHead) return [["rm", "--cached", "-f", "--", path]];
+  if (xy === "AD" || xy === "DD") return [["rm", "--cached", "-f", "--", path]];
   if (xy === "UA" || xy === "DU") {
     return [["reset", "HEAD", "--", path], ["clean", "-fd", "--", path]];
   }
@@ -312,7 +313,7 @@ export default class Changes extends View {
     const stats = parseNumstat(await loadNumstats(git, tracked, hasHead));
     const files = parseStatusFiles(shown, stats);
     if (!this.current(context)) return;
-    if (this.applyRefreshState(root, on, hasHead, files, entries.length > 1000, context)) {
+    if (this.applyRefreshState(root, on, hasHead, files, entries.length > 1000, context) && this.viewMode === "changes") {
       try { await this.load(this.open, context); }
       catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
     }
@@ -494,7 +495,7 @@ export default class Changes extends View {
 
   toggleStage(file, cx) {
     if (file.staged) {
-      const cmd = this.hasHead ? ["reset", "HEAD", "--", file.path] : ["rm", "--cached", "--", file.path];
+      const cmd = this.hasHead ? ["reset", "HEAD", "--", file.path] : ["rm", "--cached", "-f", "--", file.path];
       this.runGitAction("unstage", "Unstage", [cmd], "Unstaged", cx);
       return;
     }
@@ -520,7 +521,12 @@ export default class Changes extends View {
   }
 
   unstageAll(cx) {
-    const cmd = this.hasHead ? ["reset", "HEAD"] : ["rm", "-r", "--cached", "."];
+    if (this.files.some(f => f.status === "U")) {
+      this.note = "Resolve merge conflicts before unstaging all";
+      cx?.notify?.();
+      return;
+    }
+    const cmd = this.hasHead ? ["reset", "HEAD"] : ["rm", "-r", "--cached", "-f", "."];
     this.runGitAction("unstage", "Unstage all", [cmd], "Unstaged all", cx);
   }
 
