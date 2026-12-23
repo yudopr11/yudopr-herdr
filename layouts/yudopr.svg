@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 92">
+  <rect width="144" height="92" rx="4" fill="#09090b"/>
+  <rect x="0.5" y="0.5" width="143" height="91" rx="3.5" fill="none" stroke="#27272a"/>
+  <rect x="36" y="16" width="102" height="68" fill="#000000" stroke="#27272a"/>
+  <rect x="36" y="6" width="28" height="10" fill="#18181b" stroke="#27272a"/>
+  <rect x="64" y="6" width="24" height="10" fill="#09090b" stroke="#27272a"/>
+  <rect x="88" y="6" width="10" height="10" fill="#09090b" stroke="#27272a"/>
+  <line x1="94" y1="16" x2="94" y2="84" stroke="#27272a"/>
+  <line x1="94" y1="50" x2="138" y2="50" stroke="#27272a"/>
+  <g fill="#ffffff" opacity=".55">
+    <rect x="6" y="7" width="22" height="5"/>
+    <path d="M8 21h16v2H8zm0 7h18v2H8zm0 7h13v2H8zm0 13h16v2H8zm0 7h18v2H8zm0 7h12v2H8zM41 10h18v2H41zm27 0h10v2H68z"/>
+  </g>
+  <g fill="#ffffff" opacity=".3">
+    <path d="M42 23h26v2H42zm0 8h35v2H42zm0 6h29v2H42zm0 6h37v2H42zm58-20h23v2h-23zm0 8h28v2h-28zm0 6h21v2h-21zm0 20h24v2h-24zm0 8h30v2h-30zm0 6h22v2h-22z"/>
+  </g>
+</svg>

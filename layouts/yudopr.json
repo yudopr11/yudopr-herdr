@@ -1,5 +1,6 @@
 {
   "id": "root",
+  "title": "yudopr",
   "cloned_from": {
     "name": "main",
     "version": "0.1.21"
@@ -445,5 +446,5 @@
     12,
     16
   ],
-  "preview": "mods/sheet-tabs/preview.svg"
+  "preview": "layouts/yudopr.svg"
 }

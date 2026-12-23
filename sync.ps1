@@ -23,7 +23,7 @@ $Mods = @(
   "yudopr-tabs",
   "toast-edited"
 )
-$Layouts = @("yudopr.json")
+$Layouts = @("yudopr.json", "yudopr.svg")
 $Themes  = @("yulog-dark.json", "yulog-light.json")
 
 $ExcludeFiles = @("gpui-kit.d.ts", "herdr.d.ts", "Thumbs.db", "desktop.ini")

@@ -6,14 +6,24 @@ All shipped Herdr files stay untouched; these are cloned/custom mods referenced 
 
 ## Contents
 
+See [RECIPE.md](RECIPE.md) for the full layout specification, behavior, and verification checklist.
+
+### Preview
+
+- `preview.png` — Live screenshot of the `yudopr` layout.
+- `layouts/yudopr.svg` — Wireframe preview shown in Herdr's layout picker.
+
 ### Layout
+
 - `layouts/yudopr.json` — Active layout (cloned from `main`), sharp `0px` sheet corners, wired to `yulog-dark` / `yulog-light` themes and the cloned mods below.
 
 ### Themes
+
 - `themes/yulog-dark.json` — Sharp monochrome dark theme derived from `yulog-v2`.
 - `themes/yulog-light.json` — Sharp monochrome light theme derived from `yulog-v2`.
 
 ### Mods
+
 - `mods/files-edited/` — Enhanced persistent file explorer (git branch indicator, git-status color coding & folder dots, New File, Rename `F2`, Copy Path, Delete confirm, Markdown Edit/Preview toggle, inline local file editor with `Ctrl+S`/`Cmd+S`, sharp monochrome UI).
 - `mods/files-menu/` — Floating context menu, prompt (New File / Rename), and delete confirmation overlay for `files-edited`.
 - `mods/yudopr-changes/` — Cloned `changes` mod with sharp `0px` corners and `1px` borders.
@@ -24,10 +34,15 @@ All shipped Herdr files stay untouched; these are cloned/custom mods referenced 
 
 ## Apply with an Agent
 
-Paste this prompt into an AI coding agent (such as `pi` or any agent with terminal access) to install and activate the full theme, layout, and mods:
+Paste this prompt into an AI coding agent (such as `pi` or any agent with terminal access):
+
+> Read `~/.config/herdr-app/AGENTS.md`, then add this layout: https://github.com/yudopr11/yudopr-herdr
+
+Or use the explicit step-by-step prompt below:
 
 > Clone `https://github.com/yudopr11/yudopr-herdr.git` (or use the local repo if already present) and apply it to my Herdr config (`~/.config/herdr-app`):
-> 1. Run `.\sync.ps1 -Direction push` on Windows (or copy `layouts/yudopr.json`, `themes/yulog-dark.json`, `themes/yulog-light.json`, and all folders under `mods/` into `~/.config/herdr-app/`, keeping any existing `gpui-kit.d.ts`, `herdr.d.ts`, `.preview/`, and `.state/`).
+>
+> 1. Run `.\sync.ps1 -Direction push` on Windows (or copy `layouts/yudopr.json`, `layouts/yudopr.svg`, `themes/yulog-dark.json`, `themes/yulog-light.json`, and all folders under `mods/` into `~/.config/herdr-app/`, keeping any existing `gpui-kit.d.ts`, `herdr.d.ts`, `.preview/`, and `.state/`).
 > 2. Leave shipped Herdr files (`main`, `sheet-*`, `files`, `changes`, `frame/`) untouched.
 > 3. Run `herdr-app check` on each copied mod (`files-edited`, `files-menu`, `yudopr-changes`, `yudopr-pane`, `yudopr-side`, `yudopr-tabs`).
 > 4. Activate the layout with `herdr-app do layout.switch '{"name":"yudopr"}'` so the `yulog-dark` / `yulog-light` themes, sharp `0px` corners, and custom mods take effect.
