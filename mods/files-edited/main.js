@@ -1661,9 +1661,17 @@ export default class Files extends View {
   }
 
   renderBranchMenu(t) {
-    return v_flex().id("files-branch-menu").flex_none().max_h(220).overflow_y_scrollbar().px(6).py(4).border_b(1).border_color(t.border).bg(t.background)
+    const showLoading = this.branchLoading && !this.branches.length;
+    const showEmpty = !this.branchLoading && !this.branches.length && !this.branchError;
+    const rowsH = this.branches.length * 26
+      + (this.branchError ? 24 : 0)
+      + (showLoading || showEmpty ? 24 : 0);
+    const maxH = 360;
+    const contentH = Math.max(34, rowsH + 9);
+    const scrollable = contentH > maxH;
+    return v_flex().id("files-branch-menu").flex_none().h(Math.min(contentH, maxH)).when(scrollable, el => el.overflow_y_scrollbar()).px(6).py(4).border_b(1).border_color(t.border).bg(t.background)
       .when(Boolean(this.branchError), el => el.child(div().px(8).py(4).text_size(11).text_color(t.ansi1).child(this.branchError)))
-      .when(this.branchLoading && !this.branches.length, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("Loading branches…")))
+      .when(showLoading, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("Loading branches…")))
       .children(this.branches.map(name => {
         const active = name === this.branch;
         return h_flex().id(`branch-${name}`).h(26).flex_none().px(8).gap(6).items_center().rounded(0).cursor_pointer().text_size(12).hover(s => s.bg(t.hover))
@@ -1671,7 +1679,7 @@ export default class Files extends View {
           .child(div().w(12).flex_none().text_color(active ? t.ansi2 : t.dim).child(active ? "✓" : ""))
           .child(div().flex_1().min_w(0).truncate().text_color(active ? t.foreground : t.muted).child(name));
       }))
-      .when(!this.branchLoading && !this.branches.length && !this.branchError, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("No local branches")));
+      .when(showEmpty, el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child("No local branches")));
   }
 
   getPreviewSelection() {
