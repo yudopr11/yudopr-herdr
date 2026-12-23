@@ -59,7 +59,6 @@ See [RECIPE.md](RECIPE.md) for the full layout specification, behavior, and veri
 | `mods/yudopr-pane/` | Cloned `sheet-pane` mod with sharp `0px` corners and `1px` borders |
 | `mods/yudopr-side/` | Cloned `sheet-side` mod with sharp `0px` corners and `1px` borders |
 | `mods/yudopr-tabs/` | Cloned `sheet-tabs` mod with square tabs and `35px` `+` button |
-| `mods/toast-edited/` | Archived copy of edited `toast` mod (not referenced by `yudopr.json`) |
 
 ## Sync & Development
 

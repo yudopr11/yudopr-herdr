@@ -6,14 +6,14 @@ Custom Herdr layout repo (`yudopr-herdr`). Changes live here and are pushed to `
 
 - `layouts/` — `yudopr.json`, `yudopr.svg`
 - `themes/` — `yulog-dark.json`, `yulog-light.json`
-- `mods/` — custom/edited Herdr mods (`files-edited`, `files-menu`, `yudopr-changes`, `yudopr-pane`, `yudopr-side`, `yudopr-tabs`, `toast-edited`)
+- `mods/` — custom/edited Herdr mods (`files-edited`, `files-menu`, `yudopr-changes`, `yudopr-pane`, `yudopr-side`, `yudopr-tabs`)
 - `test/` — zero-dependency unit & contract tests using Node's built-in `node:test`
 - `sync.ps1` — pushes/pulls listed mods, layouts, and themes between this repo and `~/.config/herdr-app` (excludes `gpui-kit.d.ts`, `herdr.d.ts`, `.preview/`, `.state/`)
 
 ## Rules
 
 - Never edit shipped Herdr files outside the synced custom mods/layouts/themes.
-- Leave `mods/*/jsconfig.json` and `mods/toast-edited/` intact unless explicitly requested.
+- Leave `mods/*/jsconfig.json` intact unless explicitly requested.
 - Keep sharp monochrome styling (`0px` corners, `1px` borders, `t.solid` / `t.raised` / `t.border` tokens).
 - Keep functions simple (cyclomatic complexity `< 15`, no nested ternaries).
 - Ensure file operations and performance optimizations work on both Windows (local/remote) and Linux/WSL/macOS/SSH.

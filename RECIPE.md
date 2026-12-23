@@ -31,13 +31,11 @@ Herdr's main window restyled into a sharp, monochrome workspace with `0px` corne
 - `mods/yudopr-changes`: cloned from `changes` (`0.1.21`) with sharp `0px` corners and `1px` borders.
 - `mods/files-edited`: persistent file explorer with git branch/status support, file CRUD, Markdown preview toggle, and inline editing.
 - `mods/files-menu`: floating context menu, prompt, and delete confirmation overlay used by `files-edited`.
-- `mods/toast-edited`: archived edited `toast` mod (not referenced by `layouts/yudopr.json`).
 
 ## Watch out
 
 - `files-edited` runs local/remote shell commands via `exec` (`git`, `powershell` on Windows, `sh` on POSIX) for directory listing, git branch/status, checkout, file creation, rename, delete, image previews, and opening files with the OS default handler.
 - Keep `files-menu` installed alongside `files-edited`: right-click menus, New File/Rename prompts, and Delete confirmation open it via `openOverlay`.
-- `mods/toast-edited` is included only as an archive and does not need to be loaded for `yudopr` to work.
 - The `pane_gaps` choice values (`4`, `8`, `12`) retain rounded `[11, 11, 11, 11]` corner radii from `main`; the default `off` state uses sharp `[0, 0, 0, 0]` corners.
 - Keep `gpui-kit.d.ts`, `herdr.d.ts`, `.preview/`, and `.state/` inside `~/.config/herdr-app/` untouched when syncing (`sync.ps1` excludes them automatically).
 
