@@ -290,6 +290,12 @@ export default class Files extends View {
       "open": () => this.show(action.path, cx),
       "toggle": () => this.toggle(action.path, cx),
       "select-all": () => this.selectAllPreview(cx),
+      "copy-paths": () => this.copyPaths(action.items, action.relative, cx),
+      "copy-text": () => {
+        cx.write_to_clipboard(action.text);
+        this.showNotice(action.notice, "success", action.duration ?? 1400);
+        cx.notify();
+      },
     };
     map[action.kind]?.();
   }
@@ -1006,7 +1012,7 @@ export default class Files extends View {
       onNewFile: name => { this.pendingAction = { kind: "new-file", dir: parentDir, name }; },
       onNewFolder: name => { this.pendingAction = { kind: "new-folder", dir: parentDir, name }; },
       onRename: newName => { this.pendingAction = { kind: "rename", path, name: newName }; },
-      onCopy: (relative, actionCx) => this.copySelectedPaths(relative, actionCx),
+      onCopy: relative => { this.pendingAction = { kind: "copy-paths", items, relative }; },
       onDelete: () => this.queueDelete(items),
     });
     const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";
@@ -1033,13 +1039,17 @@ export default class Files extends View {
   }
 
   copySelectedPaths(relative, cx) {
-    const items = this.selectedList();
-    if (!items.length) return;
+    this.copyPaths(this.selectedList(), relative, cx);
+  }
+
+  copyPaths(items, relative, cx) {
+    if (!items?.length) return;
     const text = items.map(p => relative ? p : this.absPath(p)).join("\n");
     cx.write_to_clipboard(text);
     const label = relative ? "rel path" : "path";
     const title = items.length === 1 ? `Copied ${label}` : `Copied ${items.length} ${label}s`;
     this.showNotice(title, "success", 1500);
+    cx.notify();
   }
 
   async execDelete(targets, on) {
@@ -1601,22 +1611,24 @@ export default class Files extends View {
     const path = this.file;
     const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     menuBus.set(token, {
-      preview: true,
+      previewMenu: true,
       hasSelection: Boolean(selected),
-      onCopySelection: actionCx => {
-        actionCx.write_to_clipboard(selected);
-        this.showNotice("Copied", "success", 1200);
+      onCopySelection: () => {
+        this.pendingAction = { kind: "copy-text", text: selected, notice: "Copied", duration: 1200 };
       },
-      onCopyAll: actionCx => {
-        actionCx.write_to_clipboard(full);
-        this.showNotice("Copied file", "success", 1200);
+      onCopyAll: () => {
+        this.pendingAction = { kind: "copy-text", text: full, notice: "Copied file", duration: 1200 };
       },
       onSelectAll: canSelectAll ? () => {
         this.pendingAction = { kind: "select-all" };
       } : null,
-      onCopyPath: (relative, actionCx) => {
-        actionCx.write_to_clipboard(relative ? path : this.absPath(path));
-        this.showNotice(relative ? "Copied rel path" : "Copied path", "success", 1400);
+      onCopyPath: relative => {
+        this.pendingAction = {
+          kind: "copy-text",
+          text: relative ? path : this.absPath(path),
+          notice: relative ? "Copied rel path" : "Copied path",
+          duration: 1400,
+        };
       },
     });
     const at = event?.position ? { x: event.position.x, y: event.position.y } : "pointer";

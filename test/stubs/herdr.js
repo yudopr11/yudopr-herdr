@@ -1,0 +1,20 @@
+export const spaces = () => [];
+export const panes = () => [];
+export const focused = () => null;
+export const exec = async () => ({ code: 0, stdout: "", stderr: "" });
+export const readTextFile = async () => "";
+export const writeTextFile = async () => {};
+export const watchFolder = () => ({ cancel() {} });
+export const theme = () => ({});
+export const settings = () => globalThis.__testHerdr?.settings ?? { wsl: false };
+export const window = () => ({
+  platform: globalThis.__testHerdr?.platform ?? "windows",
+  active: true,
+});
+export const props = () => ({});
+export const openOverlay = opts => {
+  if (globalThis.__testHerdr) globalThis.__testHerdr.lastOverlay = opts;
+};
+export const closeOverlay = () => {};
+export const notify = () => {};
+export const appHome = () => "C:/Users/test/.config/herdr-app";

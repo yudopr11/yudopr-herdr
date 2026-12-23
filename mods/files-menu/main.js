@@ -80,7 +80,7 @@ export default class FilesMenu extends View {
 
   menuItems(data) {
     if (!data) return [];
-    if (data.preview) return this.previewMenuItems(data);
+    if (data.previewMenu) return this.previewMenuItems(data);
     if (data.empty) {
       return [
         { id: "new-file", label: "New File", keepOpen: true, run: actionCx => this.startPrompt("new-file", "", actionCx) },
