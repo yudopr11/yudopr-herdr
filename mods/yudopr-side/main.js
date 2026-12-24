@@ -37,7 +37,9 @@ export default class SheetSide extends View {
   }
 
   top(t, narrow, mac, width) {
-    const label = narrow ? "Expand sidebar" : sidebarMode() === "hide" ? "Hide sidebar" : "Fold sidebar";
+    let label = "Fold sidebar";
+    if (narrow) label = "Expand sidebar";
+    else if (sidebarMode() === "hide") label = "Hide sidebar";
     const toggle = this.button(t, "sheet-sidebar-toggle", "sidebar", label,
       toggleSidebar);
     const hasLights = mac && !window()?.fullscreen;

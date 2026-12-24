@@ -43,7 +43,10 @@ export function toggleSidebar() {
   if (sidebar.hidden || !expanded(width)) {
     rememberWidth(root, sidebar);
     const remembered = shared(sidebarWidthKey());
-    resizeSidebar(expanded(width) ? width : expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+    let targetWidth = DEFAULT_SIDEBAR_WIDTH;
+    if (expanded(width)) targetWidth = width;
+    else if (expanded(remembered)) targetWidth = remembered;
+    resizeSidebar(targetWidth);
     if (sidebar.hidden) showSidebar();
     return;
   }

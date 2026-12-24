@@ -135,6 +135,53 @@ function buildGitMarks(root, stdout) {
   return { marks, dirMarks };
 }
 
+export function parseIgnoredOutput(stdout) {
+  const ignored = new Set();
+  if (!stdout) return ignored;
+  for (const raw of stdout.split("\n")) {
+    const cleaned = raw.replace(/\r$/, "").replaceAll("\\", "/").replace(/\/+$/, "");
+    if (cleaned) ignored.add(cleaned);
+  }
+  return ignored;
+}
+
+export function chunkIgnorePaths(paths, maxChars = 6000, maxItems = 200) {
+  const chunks = [];
+  let current = [];
+  let chars = 0;
+  for (const path of paths) {
+    const cost = path.length + 1;
+    if (current.length && (current.length >= maxItems || chars + cost > maxChars)) {
+      chunks.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(path);
+    chars += cost;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+async function checkIgnoredPaths(root, on, entriesByFolder) {
+  const candidates = [];
+  for (const [prefix, list] of entriesByFolder) {
+    for (const entry of list ?? []) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      candidates.push(entry.dir ? `${rel}/` : rel);
+    }
+  }
+  const ignored = new Set();
+  if (!candidates.length) return ignored;
+  const flags = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "check-ignore", "--"];
+  for (const chunk of chunkIgnorePaths(candidates)) {
+    const r = await exec("git", [...flags, ...chunk], { cwd: root, on }).catch(() => null);
+    if (r?.code !== 0 || !r.stdout) continue;
+    for (const path of parseIgnoredOutput(r.stdout)) ignored.add(path);
+  }
+  return ignored;
+}
+
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|svg|avif|tiff?)$/i;
 const formatBytes = bytes => {
@@ -235,7 +282,7 @@ async function directory(path, on) {
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map();
-    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.branch = null;
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.ignored = new Set(); this.branch = null;
     this.branchMenu = false; this.branches = []; this.branchLoading = false; this.branchError = null;
     this.selected = new Set(); this.anchor = null; this.cursor = null; this.visiblePaths = []; this.visibleEntries = new Map();
     this.dragActive = false; this.dragStart = null; this.dragMoved = false;
@@ -432,6 +479,7 @@ export default class Files extends View {
     this.pending = new Set();
     this.marks = {};
     this.dirMarks = {};
+    this.ignored = new Set();
     this.branch = null;
     this.branchMenu = false;
     this.branches = [];
@@ -529,6 +577,8 @@ export default class Files extends View {
       this.dirMarks = git.dirMarks;
       this.branch = git.branch;
       this.repoRoot = git.repoRoot;
+      const ok = await this.refreshIgnored(cwd, on, git.repoRoot, idleWatchedPoll, context);
+      if (!ok) return;
       this.error = null;
       if (!idleWatchedPoll) this.refreshOpenFile(context, cwd, on, cx);
     } catch (e) {
@@ -558,6 +608,28 @@ export default class Files extends View {
     cx.spawn(cx => this.performRefresh(cwd, on, request, context, cx));
   }
 
+  async refreshIgnored(cwd, on, repoRoot, idleWatchedPoll, context) {
+    if (!repoRoot) {
+      this.ignored = new Set();
+      return true;
+    }
+    if (idleWatchedPoll && this.ignored) return true;
+    const nextIgnored = await checkIgnoredPaths(cwd, on, this.entries);
+    if (!this.current(context)) return false;
+    this.ignored = nextIgnored;
+    return true;
+  }
+
+  async loadAndCheckFolder(path, context) {
+    await this.loadFolder(path, context);
+    if (!this.current(context) || !this.repoRoot || this.isPathIgnored(path)) return;
+    const items = this.entries.get(path) ?? [];
+    const extra = await checkIgnoredPaths(this.root, this.on, new Map([[path, items]]));
+    if (!this.current(context) || !extra.size) return;
+    this.ignored ??= new Set();
+    for (const p of extra) this.ignored.add(p);
+  }
+
   toggle(path, cx) {
     if (this.folders.has(path)) {
       for (const folder of Array.from(this.folders)) if (folder === path || folder.startsWith(path + "/")) {
@@ -570,7 +642,7 @@ export default class Files extends View {
         const context = this.context;
         this.pending.add(path);
         cx.spawn(async cx => {
-          try { await this.loadFolder(path, context); }
+          try { await this.loadAndCheckFolder(path, context); }
           catch (e) { if (this.current(context)) this.error = String(e); }
           finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
         });
@@ -1484,13 +1556,25 @@ export default class Files extends View {
     });
   }
 
-  rowMarkStyle(entry, mark, selected, t) {
+  isPathIgnored(path) {
+    if (!this.ignored?.size) return false;
+    if (this.ignored.has(path)) return true;
+    let idx = path.indexOf("/");
+    while (idx !== -1) {
+      if (this.ignored.has(path.slice(0, idx))) return true;
+      idx = path.indexOf("/", idx + 1);
+    }
+    return false;
+  }
+
+  rowMarkStyle(entry, mark, selected, t, ignored = false) {
     const tint = mark ? markColor(mark, t) : null;
     const iconName = entry.dir ? "folder" : "file";
-    let iconColor = t.muted;
+    let iconColor = ignored ? t.dim : t.muted;
     if (selected) iconColor = t.foreground;
     if (tint) iconColor = tint;
-    const nameColor = tint ?? t.foreground;
+    let nameColor = ignored ? t.dim : t.foreground;
+    if (tint) nameColor = tint;
     return { tint, iconName, iconColor, nameColor };
   }
 
@@ -1504,8 +1588,9 @@ export default class Files extends View {
     const open = this.folders.has(path);
     const full = normPath(under(this.root, path));
     const mark = entry.dir ? this.dirMarks[full] : this.marks[full];
+    const ignored = this.isPathIgnored(path);
     const selected = this.selected.has(path);
-    const { tint, iconName, iconColor, nameColor } = this.rowMarkStyle(entry, mark, selected, t);
+    const { tint, iconName, iconColor, nameColor } = this.rowMarkStyle(entry, mark, selected, t, ignored);
     const chevronIcon = open ? "down" : "right";
     const chevron = entry.dir
       ? svg(`mods/files-edited/chevron-${chevronIcon}.svg`).size(12).flex_none().text_color(t.dim)
@@ -1539,7 +1624,7 @@ export default class Files extends View {
       .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.handleRowRightClick(path, entry, e, cx); })
       .child(chevron)
       .child(svg(`mods/files-edited/${iconName}.svg`).size(14).flex_none().text_color(iconColor))
-      .child(div().flex_1().min_w(0).truncate().when(Boolean(tint || selected), el => el.text_color(nameColor)).child(entry.name))
+      .child(div().flex_1().min_w(0).truncate().when(Boolean(tint || selected || ignored), el => el.text_color(nameColor)).child(entry.name))
       .when(Boolean(badge), el => el.child(badge));
   }
 

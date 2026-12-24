@@ -26,7 +26,7 @@ registerHooks({
   },
 });
 
-const { default: Files, branchMenuLayout } = await import("../mods/files-edited/main.js");
+const { default: Files, branchMenuLayout, parseIgnoredOutput, chunkIgnorePaths } = await import("../mods/files-edited/main.js");
 const { default: FilesMenu } = await import("../mods/files-menu/main.js");
 
 const menuBus = globalThis[Symbol.for("herdr.filesMenu.v1")];
@@ -472,5 +472,35 @@ describe("Files + FilesMenu integration", () => {
     const overflow = branchMenuLayout({ branchCount: 20, branchError: null, branchLoading: false });
     assert.equal(overflow.height, 360);
     assert.equal(overflow.scrollable, true);
+  });
+
+  it("parses and chunks gitignored paths and mutes ignored rows", () => {
+    const parsed = parseIgnoredOutput("test.log\r\n.preview/\nnode_modules\\pkg/\n\n");
+    assert.deepEqual([...parsed], ["test.log", ".preview", "node_modules/pkg"]);
+
+    const chunks = chunkIgnorePaths(["aaaa", "bbbb", "cccc", "dddd"], 10, 10);
+    assert.deepEqual(chunks, [["aaaa", "bbbb"], ["cccc", "dddd"]]);
+
+    const f = makeFiles();
+    assert.equal(f.isPathIgnored("app.js"), false);
+    f.ignored = parsed;
+    assert.equal(f.isPathIgnored("test.log"), true);
+    assert.equal(f.isPathIgnored(".preview"), true);
+    assert.equal(f.isPathIgnored(".preview/out.png"), true);
+    assert.equal(f.isPathIgnored("src/index.js"), false);
+
+    const t = { foreground: "#fff", muted: "#aaa", dim: "#666", ansi3: "#fa0" };
+    assert.deepEqual(
+      f.rowMarkStyle({ dir: false }, null, false, t, true),
+      { tint: null, iconName: "file", iconColor: "#666", nameColor: "#666" },
+    );
+    assert.deepEqual(
+      f.rowMarkStyle({ dir: true }, null, true, t, true),
+      { tint: null, iconName: "folder", iconColor: "#fff", nameColor: "#666" },
+    );
+    assert.deepEqual(
+      f.rowMarkStyle({ dir: false }, "M", false, t, true),
+      { tint: "#fa0", iconName: "file", iconColor: "#fa0", nameColor: "#fa0" },
+    );
   });
 });

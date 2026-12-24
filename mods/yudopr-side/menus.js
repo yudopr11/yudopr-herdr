@@ -151,8 +151,8 @@ export class SidebarMenu {
           this.scroll?.scroll_to_item(this.at);
         } else if (this.colors && (e.key === "left" || e.key === "right")) {
           const count = PALETTE.length;
-          this.colorAt = this.colorAt < 0 ? (e.key === "right" ? 0 : count - 1)
-            : (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
+          if (this.colorAt < 0) this.colorAt = e.key === "right" ? 0 : count - 1;
+          else this.colorAt = (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
         } else if (e.key === "enter") {
           if (this.colors && this.colorAt >= 0) this.chooseColor(PALETTE[this.colorAt][0]);
           else menu[this.at]?.action();

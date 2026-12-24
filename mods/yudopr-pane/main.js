@@ -10,7 +10,8 @@ function icon(p, size, color) {
 function folder(cwd) {
   if (!cwd) return "";
   const h = home();
-  return cwd === h ? "~" : cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
+  if (cwd === h) return "~";
+  return cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
 }
 
 function programInk(theme, background) {
