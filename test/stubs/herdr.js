@@ -5,7 +5,10 @@ export const exec = async (...args) => {
   if (globalThis.__testHerdr?.exec) return globalThis.__testHerdr.exec(...args);
   return { code: 0, stdout: "", stderr: "" };
 };
-export const readTextFile = async () => "";
+export const readTextFile = async (...args) => {
+  if (globalThis.__testHerdr?.readTextFile) return globalThis.__testHerdr.readTextFile(...args);
+  return "";
+};
 export const writeTextFile = async (...args) => {
   if (globalThis.__testHerdr?.writeTextFile) return globalThis.__testHerdr.writeTextFile(...args);
 };
@@ -22,4 +25,5 @@ export const openOverlay = opts => {
 };
 export const closeOverlay = () => {};
 export const notify = () => {};
+export const home = () => globalThis.__testHerdr?.home ?? "C:/Users/test";
 export const appHome = () => "C:/Users/test/.config/herdr-app";

@@ -384,8 +384,29 @@
                         }
                       ],
                       "active": "files"
+                    },
+                    {
+                      "id": "usage",
+                      "type": "block",
+                      "content": {
+                        "mod": "yudopr-usage",
+                        "props": {
+                          "bare": true
+                        }
+                      },
+                      "size": {
+                        "px": 184
+                      },
+                      "min": 120,
+                      "max": 360
                     }
                   ],
+                  "divider": {
+                    "width": 1,
+                    "color": "border",
+                    "hover": "accent",
+                    "active": "accent"
+                  },
                   "size": {
                     "px": 368
                   },

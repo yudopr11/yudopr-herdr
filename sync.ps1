@@ -20,7 +20,8 @@ $Mods = @(
   "yudopr-changes",
   "yudopr-pane",
   "yudopr-side",
-  "yudopr-tabs"
+  "yudopr-tabs",
+  "yudopr-usage"
 )
 $Layouts = @("yudopr.json", "yudopr.svg")
 $Themes  = @("yulog-dark.json", "yulog-light.json")
