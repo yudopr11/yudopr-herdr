@@ -28,6 +28,10 @@ const {
   parseClaudeStats,
   formatTokens,
   classifyClaudeError,
+  formatAgyVersion,
+  parseClaudeReset,
+  parseClaudeUsage,
+  default: Usage,
 } = await import("../mods/yudopr-usage/main.js");
 
 describe("yudopr-usage helpers", () => {
@@ -192,4 +196,139 @@ describe("yudopr-usage helpers", () => {
     assert.match(classifyClaudeError("cannot start claude: program not found"), /claude CLI not found/);
     assert.equal(classifyClaudeError("unexpected error\nline 2"), "unexpected error");
   });
+
+  it("parses claude /usage limits as percent left", () => {
+    const now = new Date(2026, 11, 24, 20, 30).getTime();
+    const result = [
+      "You are currently using your subscription to power your Claude Code usage",
+      "",
+      "Current session: 2% used · 8m of 5h · resets Dec 25, 1:10am (Asia/Jakarta)",
+      "Current week (all models): 13% used · day 7 of 7 · resets Dec 25, 5am (Asia/Jakarta)",
+      "Current week (Opus): 90% used",
+      "  48%  See what fills your context",
+    ].join("\n");
+    const { groups } = parseClaudeUsage(JSON.stringify({ is_error: false, result }), now);
+    assert.deepEqual(groups.map(g => [g.name, g.buckets.map(b => [b.label, b.percent, b.resetTime])]), [
+      ["All models", [
+        ["5h", 98, new Date(2026, 11, 25, 1, 10).toISOString()],
+        ["Week", 87, new Date(2026, 11, 25, 5, 0).toISOString()],
+      ]],
+      ["Opus", [["Week", 10, ""]]],
+    ]);
+    assert.deepEqual(parseClaudeUsage(JSON.stringify({ result: "Not logged in\nmore" })), { groups: [], note: "Not logged in" });
+    assert.throws(() => parseClaudeUsage("nope"), /Invalid usage output/);
+    assert.throws(() => parseClaudeUsage(JSON.stringify({ is_error: true, result: "Not logged in" })), /Not logged in/);
+  });
+
+  it("reads reset times without a date and across new year", () => {
+    const now = new Date(2026, 11, 31, 23, 0).getTime();
+    assert.equal(parseClaudeReset("3am", now), new Date(2027, 0, 1, 3, 0).toISOString());
+    assert.equal(parseClaudeReset("Jan 2, 12pm", now), new Date(2027, 0, 2, 12, 0).toISOString());
+    assert.equal(parseClaudeReset("soon", now), "");
+  });
+
+  it("does not mistake server errors for a missing CLI or a sign-in problem", () => {
+    assert.equal(classifyUsageError("HTTP 404 not found"), "HTTP 404 not found");
+    assert.equal(classifyUsageError("unknown author field"), "unknown author field");
+    assert.match(classifyUsageError("cannot start agy: No such file or directory (os error 2)"), /agy CLI not found/);
+    for (const text of ["401 Unauthorized", "authentication failed", "OAuth token expired", "You are signed out", "please log in"]) {
+      assert.match(classifyUsageError(text), /agy login/, text);
+    }
+  });
+
+  it("keeps the claude limits when only the version fails, and reports a missing CLI", async () => {
+    const usage = JSON.stringify({ result: "Current session: 2% used · resets 1am (X)" });
+    const load = async exec => {
+      const jobs = [];
+      const cx = { notify() {}, spawn: fn => jobs.push(fn(cx)), timer: { every() {} } };
+      globalThis.__testHerdr = { exec };
+      try {
+        const view = new Usage();
+        view.init({}, cx);
+        await Promise.all(jobs);
+        view.refreshClaude(cx);
+        await Promise.all(jobs);
+        return view.claude;
+      } finally {
+        delete globalThis.__testHerdr;
+      }
+    };
+    const slow = await load(async (_cmd, args) => {
+      if (args[0] === "--version") throw new Error("timed out");
+      return { code: 0, stdout: usage, stderr: "" };
+    });
+    assert.equal(slow.error, null);
+    assert.equal(slow.groups[0].buckets[0].percent, 98);
+    const missing = await load(async () => { throw new Error("cannot start claude: program not found"); });
+    assert.match(missing.error, /claude CLI not found/);
+    const failing = await load(async (_cmd, args) => args[0] === "--version"
+      ? { code: 0, stdout: "2.1.0 (Claude Code)", stderr: "" }
+      : { code: 1, stdout: "", stderr: "network down" });
+    assert.equal(failing.error, null);
+    assert.equal(failing.limitsError, "network down");
+    assert.equal(failing.lastLoadedAt, 0);
+  });
+
+  it("shows the agy version, and keeps the limits when it cannot be read", async () => {
+    assert.equal(formatAgyVersion("1.2.3\r\n"), "1.2.3 (Antigravity)");
+    assert.equal(formatAgyVersion("agy version v1.2.3-beta.1"), "1.2.3-beta.1 (Antigravity)");
+    assert.equal(formatAgyVersion(""), "");
+    const usage = JSON.stringify({ command: { data: { groups: [{ name: "Gemini", buckets: [] }] } } });
+    for (const works of [true, false]) {
+      const jobs = [];
+      const cx = { notify() {}, spawn: fn => jobs.push(fn(cx)), timer: { every() {} } };
+      globalThis.__testHerdr = {
+        exec: async (_cmd, args) => {
+          if (args[0] !== "--version") return { code: 0, stdout: usage, stderr: "" };
+          if (!works) throw new Error("timed out");
+          return { code: 0, stdout: "1.2.3\n", stderr: "" };
+        },
+      };
+      try {
+        const view = new Usage();
+        view.init({}, cx);
+        await Promise.all(jobs);
+        assert.equal(view.agy.version, works ? "1.2.3 (Antigravity)" : "");
+        assert.equal(view.agy.groups.length, 1);
+        assert.equal(view.agy.error, null);
+      } finally {
+        delete globalThis.__testHerdr;
+      }
+    }
+  });
+
+  for (const code of [0, 1]) {
+    it(`refreshes every 10 minutes when agy ${code ? "fails" : "works"}`, async () => {
+      const realNow = Date.now;
+      let now = 1e12;
+      let tick;
+      let jobs = [];
+      const runs = [];
+      const cx = { notify() {}, spawn: fn => jobs.push(fn(cx)), timer: { every: (_ms, fn) => { tick = fn; } } };
+      Date.now = () => now;
+      globalThis.__testHerdr = {
+        exec: async (_cmd, args) => {
+          if (args[0] === "--version") return { code: 0, stdout: "1.2.3", stderr: "" };
+          runs.push(Math.round((now - 1e12) / 60000));
+          now += 2000;
+          return { code, stdout: JSON.stringify({ command: { data: { groups: [] } } }), stderr: "" };
+        },
+      };
+      try {
+        const view = new Usage();
+        view.init({}, cx);
+        for (let minute = 1; minute <= 30; minute++) {
+          await Promise.all(jobs);
+          jobs = [];
+          now = 1e12 + minute * 60000;
+          tick(cx);
+        }
+        await Promise.all(jobs);
+      } finally {
+        Date.now = realNow;
+        delete globalThis.__testHerdr;
+      }
+      assert.deepEqual(runs, [0, 10, 20, 30]);
+    });
+  }
 });

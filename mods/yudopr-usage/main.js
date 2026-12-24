@@ -1,9 +1,10 @@
-// AI usage panel supporting `agy` (official `agy usage --json`) and `claude` (CLI check + local stats cache).
+// AI usage panel supporting `agy` (official `agy usage --json`) and `claude` (`claude -p /usage` limits + local stats cache).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, home, readTextFile, theme, window } from "herdr";
 
 export const REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const CHECK_INTERVAL_MS = 60 * 1000;
 const PROVIDERS = ["agy", "claude"];
 const STORE_PROVIDERS_KEY = "yudopr.usage.providers";
 const STORE_TAB_KEY = "yudopr.usage.activeTab";
@@ -71,11 +72,8 @@ export function usageBarColor(percent, t) {
 }
 
 function isMissingCliError(lower) {
-  return (
-    lower.includes("enoent") ||
-    lower.includes("not found") ||
-    lower.includes("cannot find")
-  );
+  // Only a program that cannot start: servers also answer "404 not found".
+  return /enoent|(program|command|cli) not found|cannot find the (file|path)|no such file or directory|is not recognized/.test(lower);
 }
 
 export function classifyUsageError(err) {
@@ -84,12 +82,7 @@ export function classifyUsageError(err) {
   if (isMissingCliError(lower)) {
     return "agy CLI not found — install agy and run agy login";
   }
-  if (
-    lower.includes("login") ||
-    lower.includes("auth") ||
-    lower.includes("unauthorized") ||
-    lower.includes("signed out")
-  ) {
+  if (/\b(log ?in|logged (in|out)|sign(ed)? ?(in|out)|(o|un)?auth(enticat\w*|ori[sz]\w*)?|401)\b/.test(lower)) {
     return "Not signed in — run agy login";
   }
   return text.split(/\r?\n/)[0] || "Failed to load agy usage";
@@ -103,10 +96,68 @@ export function classifyClaudeError(err) {
   return text.split(/\r?\n/)[0] || "Failed to check claude CLI";
 }
 
-export function shouldAutoRefresh(lastLoadedAt, now, active, loading) {
+// "1.2.3" becomes "1.2.3 (Antigravity)", like claude's own "2.1.0 (Claude Code)".
+export function formatAgyVersion(stdout) {
+  const line = String(stdout || "").trim().split(/\r?\n/)[0];
+  const version = /\d+(?:\.\d+)+[\w.+-]*/.exec(line)?.[0];
+  return version ? `${version} (Antigravity)` : "";
+}
+
+export function shouldAutoRefresh(lastTriedAt, now, active, loading) {
   if (!active || loading) return false;
-  if (!lastLoadedAt) return true;
-  return now - lastLoadedAt >= REFRESH_INTERVAL_MS;
+  if (!lastTriedAt) return true;
+  return now - lastTriedAt >= REFRESH_INTERVAL_MS;
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+// "Dec 25, 1:10am" or "1:10am", in this computer's time zone, as an ISO time.
+export function parseClaudeReset(text, now = Date.now()) {
+  const m = /^(?:([a-z]{3})[a-z]* (\d{1,2})(?:,| at)? )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i.exec(String(text || "").trim());
+  if (!m) return "";
+  const base = new Date(now);
+  const hours = Number(m[3]) % 12 + (m[5].toLowerCase() === "pm" ? 12 : 0);
+  const month = m[1] ? MONTHS.indexOf(m[1].toLowerCase()) : base.getMonth();
+  if (month < 0) return "";
+  const day = m[2] ? Number(m[2]) : base.getDate();
+  const at = new Date(base.getFullYear(), month, day, hours, Number(m[4] || 0));
+  const dayMs = 24 * 60 * 60 * 1000;
+  if (!m[1] && at.getTime() < now - 60 * 1000) at.setDate(at.getDate() + 1);
+  // The text has no year: a date far in the past is next year's.
+  else if (m[1] && at.getTime() < now - 180 * dayMs) at.setFullYear(at.getFullYear() + 1);
+  return at.toISOString();
+}
+
+// Reads the limits from `claude -p /usage --output-format json`; shows what is left, like agy.
+export function parseClaudeUsage(stdout, now = Date.now()) {
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new Error("Invalid usage output from claude");
+  }
+  if (parsed?.is_error) throw new Error(String(parsed.result || "claude /usage failed"));
+  const groups = new Map();
+  for (const line of String(parsed?.result || "").split(/\r?\n/)) {
+    const m = /^Current (session|week)(?: \(([^)]+)\))?: (\d+(?:\.\d+)?)% used(.*)$/i.exec(line.trim());
+    if (!m) continue;
+    const session = m[1].toLowerCase() === "session";
+    const name = session || !m[2] || /^all models$/i.test(m[2]) ? "All models" : m[2];
+    const reset = /resets (.+?)(?: \([^)]*\))?$/i.exec(m[4]);
+    const remainingFraction = 1 - Number(m[3]) / 100;
+    if (!groups.has(name)) groups.set(name, { name, buckets: [] });
+    groups.get(name).buckets.push({
+      id: `claude-${name}-${session ? "5h" : "weekly"}`,
+      label: session ? "5h" : "Week",
+      window: session ? "5h" : "weekly",
+      percent: clampPercent(remainingFraction),
+      remainingFraction,
+      resetTime: reset ? parseClaudeReset(reset[1], now) : "",
+    });
+  }
+  // Without limits, the CLI's first line says why (signed out, API billing, ...).
+  const note = groups.size ? "" : String(parsed?.result || "").trim().split(/\r?\n/)[0];
+  return { groups: Array.from(groups.values()), note };
 }
 
 export function normalizeProviders(raw) {
@@ -217,10 +268,10 @@ export default class Usage extends View {
     this.enabled = normalizeProviders(readStored(STORE_PROVIDERS_KEY));
     this.activeTab = resolveActiveTab(this.enabled, readStored(STORE_TAB_KEY));
     this.pickerOpen = false;
-    this.agy = { groups: [], loading: false, error: null, lastLoadedAt: 0 };
-    this.claude = { installed: false, version: "", stats: null, loading: false, error: null, lastLoadedAt: 0 };
+    this.agy = { version: "", groups: [], loading: false, error: null, lastLoadedAt: 0, lastTriedAt: 0 };
+    this.claude = { installed: false, version: "", groups: [], note: "", limitsError: null, stats: null, loading: false, error: null, lastLoadedAt: 0, lastTriedAt: 0 };
     this.refreshEnabled(cx);
-    cx.timer.every(REFRESH_INTERVAL_MS, innerCx => this.refreshIfDue(innerCx));
+    cx.timer.every(CHECK_INTERVAL_MS, innerCx => this.refreshIfDue(innerCx));
   }
 
   persistSelection() {
@@ -258,10 +309,11 @@ export default class Usage extends View {
   refreshIfDue(cx) {
     const active = window()?.active !== false;
     const now = Date.now();
-    if (this.enabled.includes("agy") && shouldAutoRefresh(this.agy.lastLoadedAt, now, active, this.agy.loading)) {
+    if (active) cx.notify(); // keeps the reset countdowns moving
+    if (this.enabled.includes("agy") && shouldAutoRefresh(this.agy.lastTriedAt, now, active, this.agy.loading)) {
       this.refreshAgy(cx);
     }
-    if (this.enabled.includes("claude") && shouldAutoRefresh(this.claude.lastLoadedAt, now, active, this.claude.loading)) {
+    if (this.enabled.includes("claude") && shouldAutoRefresh(this.claude.lastTriedAt, now, active, this.claude.loading)) {
       this.refreshClaude(cx);
     }
   }
@@ -278,10 +330,16 @@ export default class Usage extends View {
   refreshAgy(cx) {
     if (this.agy.loading) return;
     this.agy.loading = true;
+    this.agy.lastTriedAt = Date.now();
     cx.notify();
     cx.spawn(async innerCx => {
       try {
-        const res = await exec("agy", ["usage", "--json"], { timeout: 15000 });
+        const [res, version] = await Promise.all([
+          exec("agy", ["usage", "--json"], { timeout: 15000 }),
+          // Only a label: a failure here must not hide the limits.
+          exec("agy", ["--version"], { timeout: 8000 }).catch(() => null),
+        ]);
+        if (version?.code === 0) this.agy.version = formatAgyVersion(version.stdout) || this.agy.version;
         if (res?.code !== 0) {
           throw new Error(res?.stderr || res?.stdout || `agy exited with code ${res?.code}`);
         }
@@ -301,19 +359,22 @@ export default class Usage extends View {
   refreshClaude(cx) {
     if (this.claude.loading) return;
     this.claude.loading = true;
+    this.claude.lastTriedAt = Date.now();
     cx.notify();
     cx.spawn(async innerCx => {
       try {
-        const res = await exec("claude", ["--version"], { timeout: 8000 });
-        if (res?.code !== 0) {
-          throw new Error(res?.stderr || res?.stdout || "claude CLI not found");
-        }
+        // The version is only a label: unless claude is missing, a failure must not hide the limits.
+        const [res] = await Promise.all([
+          exec("claude", ["--version"], { timeout: 8000 }).catch(e => ({ code: -1, stderr: String(e?.message || e) })),
+          this.loadClaudeLimits(),
+        ]);
+        if (res?.code === 0) this.claude.version = String(res.stdout || "").trim().split(/\r?\n/)[0];
+        else if (this.claude.limitsError && isMissingCliError(String(res?.stderr || "").toLowerCase())) throw new Error(res.stderr);
         this.claude.installed = true;
-        this.claude.version = String(res.stdout || "").trim().split(/\r?\n/)[0];
         const raw = await readTextFile(claudeStatsPath()).catch(() => null);
         this.claude.stats = parseClaudeStats(raw);
         this.claude.error = null;
-        this.claude.lastLoadedAt = Date.now();
+        if (!this.claude.limitsError) this.claude.lastLoadedAt = Date.now();
       } catch (e) {
         this.claude.installed = false;
         this.claude.stats = null;
@@ -323,6 +384,20 @@ export default class Usage extends View {
         innerCx.notify();
       }
     });
+  }
+
+  async loadClaudeLimits() {
+    try {
+      // /usage is answered by the CLI itself: no model call, no tokens. Safe mode skips hooks and MCP servers.
+      const res = await exec("claude", ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode"], { cwd: home(), timeout: 60000 });
+      if (res?.code !== 0 && !res?.stdout) throw new Error(res?.stderr || "claude /usage failed");
+      const { groups, note } = parseClaudeUsage(res.stdout);
+      this.claude.groups = groups;
+      this.claude.note = note;
+      this.claude.limitsError = null;
+    } catch (e) {
+      this.claude.limitsError = String(e?.message || e).trim().split(/\r?\n/)[0];
+    }
   }
 
   activeState() {
@@ -521,6 +596,16 @@ export default class Usage extends View {
       .child(message);
   }
 
+  renderGroups(groups, t) {
+    const now = Date.now();
+    return groups.map(group =>
+      v_flex()
+        .gap(5)
+        .child(div().text_size(11).font_medium().text_color(t.muted).truncate().child(`${group.name} · % left`))
+        .children(group.buckets.map(bucket => this.renderBucket(bucket, t, now)))
+    );
+  }
+
   renderAgyBody(t) {
     const state = this.agy;
     if (!state.groups.length && state.loading) {
@@ -532,19 +617,14 @@ export default class Usage extends View {
     if (!state.groups.length) {
       return div().text_size(11.5).text_color(t.dim).child("No usage data");
     }
-    const now = Date.now();
     return v_flex()
       .gap(10)
-      .children(
-        state.groups.map(group =>
-          v_flex()
-            .gap(5)
-            .child(div().text_size(11).font_medium().text_color(t.muted).truncate().child(group.name))
-            .children(group.buckets.map(bucket => this.renderBucket(bucket, t, now)))
-        )
-      )
+      .children(this.renderGroups(state.groups, t))
       .when(Boolean(state.error), el =>
         el.child(div().text_size(10.5).text_color(t.ansi1).truncate().child(state.error))
+      )
+      .when(Boolean(state.version), el =>
+        el.child(div().text_size(10.5).text_color(t.dim).truncate().child(state.version))
       );
   }
 
@@ -559,24 +639,30 @@ export default class Usage extends View {
 
   renderClaudeBody(t) {
     const state = this.claude;
-    if (!state.lastLoadedAt && state.loading) {
+    if (!state.lastLoadedAt && !state.limitsError && state.loading) {
       return div().text_size(11.5).text_color(t.dim).child("Checking claude CLI…");
     }
     if (state.error) {
       return this.renderErrorBox(state.error, t);
     }
-    const stats = state.stats;
-    if (!stats) {
-      return v_flex()
-        .gap(6)
-        .child(div().text_size(11).text_color(t.foreground).child(`claude installed${state.version ? ` (${state.version})` : ""}`))
-        .child(div().text_size(10.5).text_color(t.dim).child("No local stats yet (~/.claude/stats-cache.json). Run /usage inside Claude for live 5h/weekly limits."));
-    }
     return v_flex()
-      .gap(6)
+      .gap(10)
+      .children(this.renderGroups(state.groups, t))
+      .when(Boolean(state.limitsError), el =>
+        el.child(div().text_size(10.5).text_color(t.ansi1).child(`Limits not updated: ${state.limitsError}`))
+      )
+      .when(!state.groups.length && !state.limitsError, el =>
+        el.child(div().text_size(10.5).text_color(t.dim).child(`No 5h/weekly limits reported${state.note ? `: ${state.note}` : ""}`))
+      )
+      .when(Boolean(state.stats), el => el.child(this.renderClaudeStats(state.stats, t)))
       .when(Boolean(state.version), el =>
         el.child(div().text_size(10.5).text_color(t.dim).truncate().child(state.version))
-      )
+      );
+  }
+
+  renderClaudeStats(stats, t) {
+    return v_flex()
+      .gap(6)
       .child(this.renderStatRow("Today", `${stats.todayMessages} msgs · ${stats.todaySessions} sess`, t))
       .child(this.renderStatRow("Total", `${stats.totalMessages} msgs · ${stats.totalSessions} sess`, t))
       .when(stats.models.length > 0, el =>
@@ -586,13 +672,6 @@ export default class Usage extends View {
             .pt(2)
             .children(stats.models.map(m => this.renderStatRow(m.name, `${formatTokens(m.tokens)} tok`, t)))
         )
-      )
-      .child(
-        div()
-          .pt(2)
-          .text_size(10.5)
-          .text_color(t.dim)
-          .child("Local stats only — run /usage in Claude for live 5h/weekly limits.")
       );
   }
 

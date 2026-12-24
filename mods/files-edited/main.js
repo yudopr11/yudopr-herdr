@@ -174,10 +174,21 @@ async function checkIgnoredPaths(root, on, entriesByFolder) {
   const ignored = new Set();
   if (!candidates.length) return ignored;
   const flags = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "check-ignore", "--"];
+  const check = async paths => {
+    const r = await exec("git", [...flags, ...paths], { cwd: root, on }).catch(() => null);
+    if (r?.code === 0) for (const path of parseIgnoredOutput(r.stdout)) ignored.add(path);
+    return r?.code;
+  };
   for (const chunk of chunkIgnorePaths(candidates)) {
-    const r = await exec("git", [...flags, ...chunk], { cwd: root, on }).catch(() => null);
-    if (r?.code !== 0 || !r.stdout) continue;
-    for (const path of parseIgnoredOutput(r.stdout)) ignored.add(path);
+    if (await check(chunk) !== 128) continue;
+    // One path inside a submodule or behind a symlink makes git reject the whole list: ask per folder.
+    const folders = new Map();
+    for (const path of chunk) {
+      const folder = path.replace(/\/$/, "").split("/").slice(0, -1).join("/");
+      if (!folders.has(folder)) folders.set(folder, []);
+      folders.get(folder).push(path);
+    }
+    if (folders.size > 1) for (const paths of folders.values()) await check(paths);
   }
   return ignored;
 }
@@ -614,8 +625,13 @@ export default class Files extends View {
       return true;
     }
     if (idleWatchedPoll && this.ignored) return true;
+    const checked = new Set(this.entries.keys());
     const nextIgnored = await checkIgnoredPaths(cwd, on, this.entries);
     if (!this.current(context)) return false;
+    // A folder opened while git was running did its own check: keep that result.
+    for (const path of this.ignored ?? []) {
+      if (!checked.has(path.split("/").slice(0, -1).join("/"))) nextIgnored.add(path);
+    }
     this.ignored = nextIgnored;
     return true;
   }

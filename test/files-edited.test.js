@@ -474,6 +474,50 @@ describe("Files + FilesMenu integration", () => {
     assert.equal(overflow.scrollable, true);
   });
 
+  it("keeps ignored paths muted when a submodule folder is open", async () => {
+    const f = new Files();
+    f.current = () => true;
+    f.entries = new Map([
+      ["", [{ name: "node_modules", dir: true }, { name: "sub", dir: true }]],
+      ["sub", [{ name: "f.txt", dir: false }]],
+    ]);
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async (_cmd, args) => args.includes("sub/f.txt")
+        ? { code: 128, stdout: "", stderr: "fatal: Pathspec 'sub/f.txt' is in submodule 'sub'" }
+        : { code: 0, stdout: "node_modules/\n", stderr: "" },
+    };
+    try {
+      await f.refreshIgnored("C:/repo", null, "C:/repo", false, {});
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+    assert.deepEqual([...f.ignored], ["node_modules"]);
+  });
+
+  it("keeps the ignored files of a folder opened during a refresh", async () => {
+    const f = new Files();
+    f.current = () => true;
+    f.entries = new Map([["", [{ name: "a.log", dir: false }]]]);
+    f.ignored = new Set(["old.log"]);
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async () => {
+        f.entries.set("src", [{ name: "b.log", dir: false }]);
+        f.ignored.add("src/b.log");
+        return { code: 0, stdout: "a.log\n", stderr: "" };
+      },
+    };
+    try {
+      await f.refreshIgnored("C:/repo", null, "C:/repo", false, {});
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+    assert.deepEqual([...f.ignored].sort(), ["a.log", "src/b.log"]);
+  });
+
   it("parses and chunks gitignored paths and mutes ignored rows", () => {
     const parsed = parseIgnoredOutput("test.log\r\n.preview/\nnode_modules\\pkg/\n\n");
     assert.deepEqual([...parsed], ["test.log", ".preview", "node_modules/pkg"]);
