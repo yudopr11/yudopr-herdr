@@ -195,6 +195,7 @@ async function checkIgnoredPaths(root, on, entriesByFolder) {
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|svg|avif|tiff?)$/i;
+const PDF_EXT = /\.pdf$/i;
 const formatBytes = bytes => {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -205,6 +206,126 @@ const psQuote = s => s.replace(/['‘’‚‛]/g, "$&$&");
 const psPath = s => s.replaceAll("/", "\\");
 const isMissingSh = e => String(e).includes("cannot start sh: program not found");
 const PER_FOLDER = 500, TOTAL = 5000;
+
+export function isPdfFile(path) {
+  return PDF_EXT.test(path ?? "");
+}
+
+export function clampPdfPage(page, pageCount) {
+  const n = Math.max(1, Math.floor(Number(page) || 1));
+  return pageCount > 0 ? Math.min(n, pageCount) : n;
+}
+
+export function parsePdfRenderMeta(stdout) {
+  const first = String(stdout ?? "").split(/\r?\n/).find(line => line.trim().length > 0) ?? "";
+  if (!first) return { pages: 0, size: 0, stamp: null };
+  const parts = first.split("|");
+  const pages = Math.max(0, Number.parseInt(parts[0], 10) || 0);
+  const size = Math.max(0, Number(parts[1]) || 0);
+  const stamp = parts[2] ? parts[2].trim() || null : null;
+  return { pages, size, stamp };
+}
+
+export function formatPdfMeta(page, pageCount, size) {
+  const pageLabel = pageCount > 0 ? `Page ${page} / ${pageCount}` : `Page ${page}`;
+  const sizeLabel = formatBytes(size);
+  return sizeLabel ? `PDF · ${pageLabel} · ${sizeLabel}` : `PDF · ${pageLabel}`;
+}
+
+function buildWindowsPdfScript(srcPath, previewDir, dstPath, page) {
+  const s = psQuote(psPath(srcPath));
+  const d = psQuote(psPath(previewDir));
+  const out = psQuote(psPath(dstPath));
+  const pg = Math.max(1, Math.floor(Number(page) || 1));
+  return [
+    "$ErrorActionPreference='Stop'",
+    `$src='${s}'; $dir='${d}'; $out='${out}'; $req=${pg}`,
+    "if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw 'File not found' }",
+    "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
+    "Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue",
+    "$item = Get-Item -LiteralPath $src",
+    "$ppm = Get-Command pdftoppm -ErrorAction SilentlyContinue",
+    "if ($ppm) {",
+    "  $pages = 0; $info = Get-Command pdfinfo -ErrorAction SilentlyContinue",
+    "  if ($info) { $m = (& $info.Source $src 2>$null | Select-String -Pattern '^Pages:\\s*(\\d+)' | Select-Object -First 1); if ($m) { $pages = [int]$m.Matches[0].Groups[1].Value } }",
+    "  $pg = if ($pages -gt 0 -and $req -gt $pages) { $pages } else { $req }",
+    "  $base = $out -replace '\\.png$',''",
+    "  & $ppm.Source -png -r 144 -f $pg -l $pg -singlefile $src $base 2>$null",
+    "  if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath ($base + '.png'))) { '{0}|{1}|{2}:{1}' -f $pages, $item.Length, $item.LastWriteTimeUtc.Ticks; exit 0 }",
+    "}",
+    "Add-Type -AssemblyName System.Runtime.WindowsRuntime",
+    "$asTaskG = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*' })[0]",
+    "$asTaskA = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and -not $_.IsGenericMethod -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]",
+    "function Await($op, $t) { $task = $asTaskG.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); $task.Result }",
+    "function AwaitAction($op) { $task = $asTaskA.Invoke($null, @($op)); $task.Wait() }",
+    "[void][Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]",
+    "[void][Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]",
+    "[void][Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]",
+    "[void][Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType=WindowsRuntime]",
+    "$sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($src)) ([Windows.Storage.StorageFile])",
+    "$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])",
+    "$pages = [int]$doc.PageCount",
+    "if ($pages -lt 1) { throw 'Empty PDF' }",
+    "$pg = if ($req -gt $pages) { $pages } else { $req }",
+    "$page = $doc.GetPage([uint32]($pg - 1))",
+    "$stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream",
+    "$opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions",
+    "$opts.DestinationWidth = [uint32]([Math]::Max(300, [Math]::Min(1400, [Math]::Round($page.Size.Width * 1.5))))",
+    "AwaitAction ($page.RenderToStreamAsync($stream, $opts))",
+    "$stream.Seek(0)",
+    "$dr = New-Object Windows.Storage.Streams.DataReader($stream)",
+    "$sz = [uint32]$stream.Size",
+    "[void](Await ($dr.LoadAsync($sz)) ([uint32]))",
+    "$bytes = New-Object byte[] $sz",
+    "$dr.ReadBytes($bytes)",
+    "[System.IO.File]::WriteAllBytes($out, $bytes)",
+    "$page.Dispose(); $stream.Dispose()",
+    "if (-not (Test-Path -LiteralPath $out -PathType Leaf) -or (Get-Item -LiteralPath $out).Length -eq 0) { throw 'Render produced empty image' }",
+    "'{0}|{1}|{2}:{1}' -f $pages, $item.Length, $item.LastWriteTimeUtc.Ticks",
+  ].join("\n");
+}
+
+const UNIX_LOCAL_PDF_SH = [
+  'set -e',
+  'dir="$1"; src="$2"; out="$3"; req="$4"',
+  '[ -f "$src" ] || { echo "File not found" >&2; exit 1; }',
+  'mkdir -p "$dir" && rm -f "$dir"/*',
+  'sz="$(wc -c < "$src" | tr -d " ")"',
+  'st="$(stat -c "%Y:%s" "$src" 2>/dev/null || stat -f "%m:%z" "$src" 2>/dev/null || true)"',
+  'pages=0',
+  'if command -v pdfinfo >/dev/null 2>&1; then pages="$(pdfinfo "$src" 2>/dev/null | awk \'/^Pages:/{print $2; exit}\')"; fi',
+  'if [ -z "$pages" ] || [ "$pages" = "0" ]; then if command -v mutool >/dev/null 2>&1; then pages="$(mutool info "$src" 2>/dev/null | awk \'/^Pages:/{print $2; exit}\')"; fi; fi',
+  'pages="${pages:-0}"',
+  'pg="$req"; if [ "$pages" -gt 0 ] 2>/dev/null && [ "$pg" -gt "$pages" ] 2>/dev/null; then pg="$pages"; fi',
+  'if command -v pdftoppm >/dev/null 2>&1; then base="${out%.png}"; pdftoppm -png -r 144 -f "$pg" -l "$pg" -singlefile "$src" "$base" >/dev/null 2>&1; [ -f "$base.png" ] && [ "$base.png" != "$out" ] && mv -f "$base.png" "$out" || true',
+  'elif command -v mutool >/dev/null 2>&1; then mutool draw -F png -r 144 -o "$out" "$src" "$pg" >/dev/null 2>&1',
+  'elif command -v gs >/dev/null 2>&1; then gs -q -dNOPAUSE -dBATCH -sDEVICE=png16m -r144 -dFirstPage="$pg" -dLastPage="$pg" -sOutputFile="$out" "$src"',
+  'else echo "NO_RENDERER" >&2; exit 2; fi',
+  '[ -s "$out" ] || { echo "Render produced empty image" >&2; exit 1; }',
+  'printf "%s|%s|%s\\n" "$pages" "$sz" "$st"',
+].join("\n");
+
+const UNIX_REMOTE_PDF_SH = [
+  'set -e',
+  'src="$1"; req="$2"',
+  '[ -f "$src" ] || { echo "File not found" >&2; exit 1; }',
+  'tmp="$(mktemp "${TMPDIR:-/tmp}/herdr-pdf-XXXXXX")"',
+  'trap \'rm -f "$tmp" "$tmp.png"\' EXIT',
+  'sz="$(wc -c < "$src" | tr -d " ")"',
+  'st="$(stat -c "%Y:%s" "$src" 2>/dev/null || stat -f "%m:%z" "$src" 2>/dev/null || true)"',
+  'pages=0',
+  'if command -v pdfinfo >/dev/null 2>&1; then pages="$(pdfinfo "$src" 2>/dev/null | awk \'/^Pages:/{print $2; exit}\')"; fi',
+  'if [ -z "$pages" ] || [ "$pages" = "0" ]; then if command -v mutool >/dev/null 2>&1; then pages="$(mutool info "$src" 2>/dev/null | awk \'/^Pages:/{print $2; exit}\')"; fi; fi',
+  'pages="${pages:-0}"',
+  'pg="$req"; if [ "$pages" -gt 0 ] 2>/dev/null && [ "$pg" -gt "$pages" ] 2>/dev/null; then pg="$pages"; fi',
+  'if command -v pdftoppm >/dev/null 2>&1; then pdftoppm -png -r 144 -f "$pg" -l "$pg" -singlefile "$src" "$tmp" >/dev/null 2>&1; out="$tmp.png"',
+  'elif command -v mutool >/dev/null 2>&1; then mutool draw -F png -r 144 -o "$tmp.png" "$src" "$pg" >/dev/null 2>&1; out="$tmp.png"',
+  'elif command -v gs >/dev/null 2>&1; then gs -q -dNOPAUSE -dBATCH -sDEVICE=png16m -r144 -dFirstPage="$pg" -dLastPage="$pg" -sOutputFile="$tmp.png" "$src"; out="$tmp.png"',
+  'else echo "NO_RENDERER" >&2; exit 2; fi',
+  '[ -s "$out" ] || { echo "Render produced empty image" >&2; exit 1; }',
+  'printf "%s|%s|%s\\n" "$pages" "$sz" "$st"',
+  'base64 < "$out" | tr -d "\\r\\n"; printf "\\n"',
+].join("\n");
 
 async function windowsDirectory(path, on) {
   // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
@@ -1279,17 +1400,180 @@ export default class Files extends View {
     return IMAGE_EXT.test(path ?? "");
   }
 
-  async getImageStamp(srcPath) {
-    if (this.isWindowsLocal()) {
+  isPdfFile(path) {
+    return isPdfFile(path);
+  }
+
+  async getFileStamp(srcPath, on = null) {
+    if (!on && this.isWindowsLocal()) {
       const s = psQuote(srcPath);
       const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${s}' -PathType Leaf) { $i = Get-Item -LiteralPath '${s}'; '{0}:{1}' -f $i.LastWriteTimeUtc.Ticks, $i.Length }`;
       const r = await exec("powershell", ["-NoProfile", "-Command", cmd]);
       if (r.code !== 0) return null;
       return r.stdout.trim() || null;
     }
-    const r = await exec("sh", ["-c", '[ -f "$1" ] || exit 0; stat -c "%Y:%s" "$1" 2>/dev/null || stat -f "%m:%z" "$1" 2>/dev/null', "files-stat", srcPath]);
+    const r = await exec("sh", ["-c", '[ -f "$1" ] || exit 0; stat -c "%Y:%s" "$1" 2>/dev/null || stat -f "%m:%z" "$1" 2>/dev/null', "files-stat", srcPath], { on });
     if (r.code !== 0) return null;
     return r.stdout.trim() || null;
+  }
+
+  async getImageStamp(srcPath) {
+    return this.getFileStamp(srcPath, null);
+  }
+
+  async writeLocalPreviewBase64(previewDir, cacheName, b64) {
+    const modDir = `${appHome().replace(/\\/g, "/").replace(/\/+$/, "")}/mods/files-edited`;
+    const b64Path = `${modDir}/.${cacheName}.b64`;
+    const dstPath = `${previewDir}/${cacheName}`;
+    await writeTextFile(b64Path, b64, null);
+    if (window()?.platform === "windows") {
+      const d = psQuote(psPath(previewDir)), s = psQuote(psPath(b64Path)), out = psQuote(psPath(dstPath));
+      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Get-ChildItem -LiteralPath '${d}' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; try { [System.IO.File]::WriteAllBytes('${out}', [Convert]::FromBase64String([System.IO.File]::ReadAllText('${s}'))) } finally { Remove-Item -LiteralPath '${s}' -Force -ErrorAction SilentlyContinue }`;
+      const r = await exec("powershell", ["-NoProfile", "-Command", cmd], { timeout: 15000 });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot decode PDF preview").trim());
+      return;
+    }
+    const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/* && (base64 -d < "$2" > "$3" 2>/dev/null || base64 -D < "$2" > "$3"); rc=$?; rm -f "$2"; exit $rc', "files-pdf-b64", previewDir, b64Path, dstPath], { timeout: 15000 });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot decode PDF preview").trim());
+  }
+
+  async stageRemotePdfPreview(srcPath, reqPage, on, previewDir, cacheName) {
+    const r = await exec("sh", ["-c", UNIX_REMOTE_PDF_SH, "files-pdf-remote", srcPath, String(reqPage)], { on, timeout: 20000 });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot render PDF").trim());
+    const lines = String(r.stdout ?? "").split(/\r?\n/);
+    const meta = parsePdfRenderMeta(lines[0] ?? "");
+    const b64 = lines.slice(1).join("").trim();
+    if (!b64) throw new Error("Empty PDF image data");
+    await this.writeLocalPreviewBase64(previewDir, cacheName, b64);
+    return meta;
+  }
+
+  async stageLocalPdfPreview(srcPath, reqPage, previewDir, dstPath) {
+    const r = this.isWindowsLocal()
+      ? await exec("powershell", ["-NoProfile", "-Command", buildWindowsPdfScript(srcPath, previewDir, dstPath, reqPage)], { timeout: 20000 })
+      : await exec("sh", ["-c", UNIX_LOCAL_PDF_SH, "files-pdf", previewDir, srcPath, dstPath, String(reqPage)], { timeout: 20000 });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot render PDF").trim());
+    return parsePdfRenderMeta(r.stdout);
+  }
+
+  async stagePdfPreview(srcPath, page, on) {
+    const reqPage = Math.max(1, Math.floor(Number(page) || 1));
+    const cacheName = `pdf-${Date.now()}-${reqPage}.png`;
+    const rel = `mods/files-edited/.preview/${cacheName}`;
+    const previewDir = `${appHome().replace(/\\/g, "/").replace(/\/+$/, "")}/mods/files-edited/.preview`;
+    const dstPath = `${previewDir}/${cacheName}`;
+    const meta = on
+      ? await this.stageRemotePdfPreview(srcPath, reqPage, on, previewDir, cacheName)
+      : await this.stageLocalPdfPreview(srcPath, reqPage, previewDir, dstPath);
+    return { rel, ...meta, page: clampPdfPage(reqPage, meta.pages) };
+  }
+
+  async extractPdfText(srcPath, on) {
+    const r = await exec("pdftotext", ["-layout", srcPath, "-"], { on, timeout: 15000 });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "pdftotext failed").trim());
+    return r.stdout ?? "";
+  }
+
+  applyPdfResult(staged) {
+    this.pdfSrc = staged.rel;
+    this.pdfPage = staged.page;
+    this.pdfPageCount = staged.pages;
+    this.pdfSize = staged.size;
+    this.pdfStamp = staged.stamp;
+    this.pdfMeta = formatPdfMeta(staged.page, staged.pages, staged.size);
+    this.fileError = null;
+    this.pdfFallbackNote = null;
+  }
+
+  applyPdfText(path, text) {
+    const safe = String(text ?? "");
+    const truncated = safe.length > 400000;
+    const bounded = truncated ? safe.slice(0, 400000) + "\n… (file truncated)" : safe;
+    this.code?.release();
+    this.code = this.createEditorState(path, bounded, true);
+    this.fileOriginal = safe;
+    this.fileTruncated = truncated;
+    this.fileDirty = false;
+    this.fileError = null;
+    this.pdfTextLoaded = true;
+    this.pdfTextError = null;
+  }
+
+  loadPdf(path, page, context, on, cx) {
+    const reqId = (this.pdfReqId = (this.pdfReqId || 0) + 1);
+    const srcPath = this.absPath(path);
+    this.pdfLoading = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const staged = await this.stagePdfPreview(srcPath, page, on);
+        if (this.file !== path || !this.current(context) || this.pdfReqId !== reqId) return;
+        this.applyPdfResult(staged);
+      } catch {
+        if (this.file !== path || !this.current(context) || this.pdfReqId !== reqId) return;
+        if (this.pdfSrc) {
+          this.showNotice("Cannot render PDF page", "error", 2500);
+        } else {
+          await this.fallbackPdfText(path, srcPath, context, on, reqId);
+        }
+      } finally {
+        if (this.file === path && this.pdfReqId === reqId) this.pdfLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  async fallbackPdfText(path, srcPath, context, on, reqId) {
+    try {
+      const [text, stamp] = await Promise.all([
+        this.extractPdfText(srcPath, on),
+        this.getFileStamp(srcPath, on).catch(() => null),
+      ]);
+      if (this.file !== path || !this.current(context) || this.pdfReqId !== reqId) return;
+      this.pdfRaw = true;
+      this.pdfStamp = stamp;
+      this.applyPdfText(path, text);
+      this.pdfFallbackNote = "Text fallback · install poppler-utils (pdftoppm) for visual pages";
+    } catch {
+      if (this.file !== path || !this.current(context) || this.pdfReqId !== reqId) return;
+      this.fileError = "Cannot preview this PDF — install poppler-utils (pdftoppm/pdftotext) or click Open";
+    }
+  }
+
+  goPdfPage(nextPage, cx) {
+    if (!this.file || !this.isPdfFile(this.file)) return;
+    const target = clampPdfPage(nextPage, this.pdfPageCount);
+    if (target === this.pdfPage && this.pdfSrc && !this.pdfLoading) return;
+    this.loadPdf(this.file, target, this.context, this.on, cx);
+  }
+
+  loadPdfText(path, context, on, cx) {
+    const srcPath = this.absPath(path);
+    const textReqId = (this.pdfTextReqId = (this.pdfTextReqId || 0) + 1);
+    this.pdfTextLoading = true;
+    this.pdfTextError = null;
+    cx.spawn(async cx => {
+      try {
+        const text = await this.extractPdfText(srcPath, on);
+        if (this.file !== path || !this.current(context) || this.pdfTextReqId !== textReqId) return;
+        this.applyPdfText(path, text);
+      } catch {
+        if (this.file !== path || !this.current(context) || this.pdfTextReqId !== textReqId) return;
+        this.pdfTextError = "Text view unavailable — install poppler-utils (pdftotext)";
+      } finally {
+        if (this.file === path && this.pdfTextReqId === textReqId) this.pdfTextLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  togglePdfMode(cx) {
+    if (!this.file || !this.isPdfFile(this.file)) return;
+    this.pdfRaw = !this.pdfRaw;
+    if (this.pdfRaw && !this.pdfTextLoaded && !this.pdfTextLoading) {
+      this.loadPdfText(this.file, this.context, this.on, cx);
+    }
+    cx.notify();
   }
 
   async stageImagePreview(srcPath, ext) {
@@ -1372,7 +1656,52 @@ export default class Files extends View {
       this.refreshOpenImage(path, context, root, cx);
       return;
     }
+    if (this.isPdfFile(path)) {
+      this.refreshOpenPdf(path, context, on, cx);
+      return;
+    }
     this.refreshOpenText(path, context, root, on, cx);
+  }
+
+  async reloadPdfContent(path, srcPath, stamp, context, on) {
+    if (!this.pdfSrc) {
+      const text = await this.extractPdfText(srcPath, on);
+      if (this.isStalePreview(path, context)) return false;
+      this.pdfStamp = stamp;
+      this.applyPdfText(path, text);
+      return true;
+    }
+    const staged = await this.stagePdfPreview(srcPath, this.pdfPage || 1, on);
+    if (this.isStalePreview(path, context)) return false;
+    this.applyPdfResult(staged);
+    if (this.pdfTextLoaded) {
+      const text = await this.extractPdfText(srcPath, on).catch(() => null);
+      if (!this.isStalePreview(path, context) && text !== null) this.applyPdfText(path, text);
+    }
+    return true;
+  }
+
+  refreshOpenPdf(path, context, on, cx) {
+    if (this.pdfLoading) return;
+    const srcPath = this.absPath(path);
+    this.fileReloading = true;
+    cx.spawn(async cx => {
+      try {
+        const stamp = await this.getFileStamp(srcPath, on);
+        if (this.isStalePreview(path, context)) return;
+        if (!stamp) {
+          this.clearPreviewState("This file is no longer available");
+          cx.notify();
+          return;
+        }
+        if (stamp === this.pdfStamp) return;
+        if (await this.reloadPdfContent(path, srcPath, stamp, context, on)) cx.notify();
+      } catch {
+        // Keep the existing PDF preview visible on transient read errors.
+      } finally {
+        if (this.file === path) this.fileReloading = false;
+      }
+    });
   }
 
   isStalePreview(path, context) {
@@ -1387,6 +1716,15 @@ export default class Files extends View {
     this.imageSrc = null;
     this.imageMeta = null;
     this.imageStamp = null;
+    this.pdfSrc = null;
+    this.pdfMeta = null;
+    this.pdfStamp = null;
+    this.pdfPageCount = 0;
+    this.pdfRaw = false;
+    this.pdfTextLoaded = false;
+    this.pdfTextLoading = false;
+    this.pdfTextError = null;
+    this.pdfFallbackNote = null;
     this.fileError = message;
   }
 
@@ -1493,6 +1831,20 @@ export default class Files extends View {
     this.imageMeta = null;
     this.imageStamp = null;
     this.imageRaw = false;
+    this.pdfSrc = null;
+    this.pdfPage = 1;
+    this.pdfPageCount = 0;
+    this.pdfSize = 0;
+    this.pdfMeta = null;
+    this.pdfStamp = null;
+    this.pdfRaw = false;
+    this.pdfLoading = false;
+    this.pdfTextLoaded = false;
+    this.pdfTextLoading = false;
+    this.pdfTextError = null;
+    this.pdfFallbackNote = null;
+    this.pdfReqId = (this.pdfReqId || 0) + 1;
+    this.pdfTextReqId = (this.pdfTextReqId || 0) + 1;
     this.fileOriginal = null;
     this.fileDirty = false;
     this.fileSaving = false;
@@ -1534,6 +1886,10 @@ export default class Files extends View {
     if (this.isImageFile(path)) {
       if (on) { this.fileError = "Remote image preview is not available"; cx.notify(); return; }
       this.loadImage(path, context, root, cx);
+      return;
+    }
+    if (this.isPdfFile(path)) {
+      this.loadPdf(path, 1, context, on, cx);
       return;
     }
     this.loadText(path, context, root, on, cx);
@@ -1724,30 +2080,40 @@ export default class Files extends View {
       .child(this.imageRaw ? "Preview" : "Edit");
   }
 
+  renderPdfToggle(t) {
+    return h_flex().id("files-pdf-toggle").px(7).h(18).flex_none().items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+      .on_click((_e, cx) => this.togglePdfMode(cx))
+      .child(this.pdfRaw ? "Preview" : "Text");
+  }
+
   renderOpenExternalButton(t) {
     return h_flex().id("files-open-ext-btn").px(7).h(18).flex_none().items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
       .on_click((_e, cx) => this.openExternal(this.file, cx))
       .child("Open");
   }
 
-  renderHeaderActions(t) {
-    if (!this.file) {
-      const items = [];
-      if (this.branch) {
-        items.push(h_flex().id("files-branch-btn").min_w(0).gap(4).px(6).h(18).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
-          .on_click((_e, cx) => this.toggleBranchMenu(cx))
-          .child(svg("mods/files-edited/git-branch.svg").size(11).flex_none().text_color(t.dim))
-          .child(div().min_w(0).truncate().child(this.branch)));
-      }
-      items.push(h_flex().id("files-filter-btn").px(5).h(18).flex_none().items_center().rounded(0).border_1().border_color(this.filterOpen ? t.accent : t.border).bg(this.filterOpen ? t.solid : t.raised).cursor_pointer().text_size(10.5).text_color(this.filterOpen ? t.solid_foreground : t.muted).hover(s => s.text_color(this.filterOpen ? t.solid_foreground : t.foreground))
-        .on_click((_e, cx) => this.filterOpen ? this.closeFilter(cx) : this.openFilter(cx))
-        .child("Find"));
-      return items;
-    }
+  renderTreeHeaderActions(t) {
     const items = [];
+    if (this.branch) {
+      items.push(h_flex().id("files-branch-btn").min_w(0).gap(4).px(6).h(18).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.text_color(t.foreground))
+        .on_click((_e, cx) => this.toggleBranchMenu(cx))
+        .child(svg("mods/files-edited/git-branch.svg").size(11).flex_none().text_color(t.dim))
+        .child(div().min_w(0).truncate().child(this.branch)));
+    }
+    items.push(h_flex().id("files-filter-btn").px(5).h(18).flex_none().items_center().rounded(0).border_1().border_color(this.filterOpen ? t.accent : t.border).bg(this.filterOpen ? t.solid : t.raised).cursor_pointer().text_size(10.5).text_color(this.filterOpen ? t.solid_foreground : t.muted).hover(s => s.text_color(this.filterOpen ? t.solid_foreground : t.foreground))
+      .on_click((_e, cx) => this.filterOpen ? this.closeFilter(cx) : this.openFilter(cx))
+      .child("Find"));
+    return items;
+  }
+
+  renderHeaderActions(t) {
+    if (!this.file) return this.renderTreeHeaderActions(t);
+    const items = [];
+    const isPdf = this.isPdfFile(this.file);
     if (this.mdText !== null) items.push(this.renderMdToggle(t));
     if (this.imageSrc && this.code) items.push(this.renderImageToggle(t));
-    if (this.imageSrc && !this.on) items.push(this.renderOpenExternalButton(t));
+    if (isPdf && this.pdfSrc) items.push(this.renderPdfToggle(t));
+    if ((this.imageSrc || isPdf) && !this.on) items.push(this.renderOpenExternalButton(t));
     if (this.fileDirty) items.push(this.renderSaveButton(t));
     return items;
   }
@@ -1797,6 +2163,9 @@ export default class Files extends View {
   }
 
   getPreviewSelection() {
+    if (this.isPdfFile(this.file) && !this.pdfRaw) {
+      return { selected: "", full: "", canSelectAll: false };
+    }
     if (this.mdText !== null && !this.mdRaw) {
       return { selected: this.mdSelection || "", full: this.mdText, canSelectAll: false };
     }
@@ -1840,7 +2209,45 @@ export default class Files extends View {
     cx.stop_propagation();
   }
 
+  renderPdfControls(t) {
+    const canPrev = this.pdfPage > 1 && !this.pdfLoading;
+    const canNext = (this.pdfPageCount === 0 || this.pdfPage < this.pdfPageCount) && !this.pdfLoading;
+    const pageText = this.pdfPageCount > 0 ? `${this.pdfPage} / ${this.pdfPageCount}` : `Page ${this.pdfPage}`;
+    return h_flex().id("files-pdf-pager").gap(6).items_center().justify_center()
+      .child(h_flex().id("files-pdf-prev").px(7).h(20).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised)
+        .text_size(11).text_color(canPrev ? t.muted : t.dim)
+        .when(canPrev, el => el.cursor_pointer().hover(s => s.text_color(t.foreground)).on_click((_e, cx) => this.goPdfPage(this.pdfPage - 1, cx)))
+        .child("← Prev"))
+      .child(div().px(6).text_size(11).text_color(t.muted).child(this.pdfLoading ? "Rendering…" : pageText))
+      .child(h_flex().id("files-pdf-next").px(7).h(20).items_center().rounded(0).border_1().border_color(t.border).bg(t.raised)
+        .text_size(11).text_color(canNext ? t.muted : t.dim)
+        .when(canNext, el => el.cursor_pointer().hover(s => s.text_color(t.foreground)).on_click((_e, cx) => this.goPdfPage(this.pdfPage + 1, cx)))
+        .child("Next →"));
+  }
+
+  renderPdfPreview(font, t) {
+    if (this.pdfRaw) {
+      if (this.code) {
+        return v_flex().id("files-pdf-text-wrap").flex_1().min_h(0)
+          .when(Boolean(this.pdfFallbackNote), el => el.child(div().px(12).py(5).border_b(1).border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(this.pdfFallbackNote)))
+          .child(v_flex().id("files-editor-wrap").flex_1().min_h(0)
+            .on_mouse_down("right", (e, cx) => this.handlePreviewRightClick(e, cx))
+            .child(Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)));
+      }
+      return div().p(12).text_color(t.dim).child(this.pdfTextError || "Extracting PDF text…");
+    }
+    if (this.pdfSrc) {
+      return v_flex().id("files-pdf-view").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10).items_center()
+        .child(this.renderPdfControls(t))
+        .child(div().w_full().max_w_full().p(8).rounded(0).border_1().border_color(t.border).bg(t.raised).flex().items_center().justify_center()
+          .child(image(this.pdfSrc).w_full().max_w_full()))
+        .when(Boolean(this.pdfMeta), el => el.child(div().text_size(11).text_color(t.dim).child(this.pdfMeta)));
+    }
+    return div().p(12).text_color(t.dim).child(this.fileError || "Rendering PDF…");
+  }
+
   renderPreview(font, t) {
+    if (this.isPdfFile(this.file)) return this.renderPdfPreview(font, t);
     if (this.imageSrc && !this.imageRaw) {
       return v_flex().id("files-img-view").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10).items_center()
         .child(div().w_full().max_w_full().p(8).rounded(0).border_1().border_color(t.border).bg(t.raised).flex().items_center().justify_center()

@@ -26,7 +26,16 @@ registerHooks({
   },
 });
 
-const { default: Files, branchMenuLayout, parseIgnoredOutput, chunkIgnorePaths } = await import("../mods/files-edited/main.js");
+const {
+  default: Files,
+  branchMenuLayout,
+  parseIgnoredOutput,
+  chunkIgnorePaths,
+  isPdfFile,
+  clampPdfPage,
+  parsePdfRenderMeta,
+  formatPdfMeta,
+} = await import("../mods/files-edited/main.js");
 const { default: FilesMenu } = await import("../mods/files-menu/main.js");
 
 const menuBus = globalThis[Symbol.for("herdr.filesMenu.v1")];
@@ -39,6 +48,20 @@ function makeCx() {
     get notified() { return notified; },
     write_to_clipboard(text) { clipboard.push(text); },
     notify() { notified += 1; },
+  };
+}
+
+function makeAsyncCx() {
+  /** @type {Promise<unknown>[]} */
+  const pending = [];
+  return {
+    ...makeCx(),
+    pending,
+    spawn(fn) {
+      const p = Promise.resolve(fn(this));
+      pending.push(p);
+      return p;
+    },
   };
 }
 
@@ -546,5 +569,340 @@ describe("Files + FilesMenu integration", () => {
       f.rowMarkStyle({ dir: false }, "M", false, t, true),
       { tint: "#fa0", iconName: "file", iconColor: "#fa0", nameColor: "#fa0" },
     );
+  });
+
+  it("handles PDF helper parsing, clamping, and metadata formatting", () => {
+    assert.equal(isPdfFile("slides.pdf"), true);
+    assert.equal(isPdfFile("docs/SPEC.PDF"), true);
+    assert.equal(isPdfFile("notes.md"), false);
+    assert.equal(isPdfFile(null), false);
+
+    assert.equal(clampPdfPage(0, 5), 1);
+    assert.equal(clampPdfPage(3, 5), 3);
+    assert.equal(clampPdfPage(9, 5), 5);
+    assert.equal(clampPdfPage(4, 0), 4);
+    assert.equal(clampPdfPage(-2, 0), 1);
+
+    assert.deepEqual(parsePdfRenderMeta("12|45678|170000:45678\n"), {
+      pages: 12,
+      size: 45678,
+      stamp: "170000:45678",
+    });
+    assert.deepEqual(parsePdfRenderMeta("0|1024|"), {
+      pages: 0,
+      size: 1024,
+      stamp: null,
+    });
+    assert.deepEqual(parsePdfRenderMeta(""), { pages: 0, size: 0, stamp: null });
+
+    assert.equal(formatPdfMeta(2, 12, 2048), "PDF · Page 2 / 12 · 2.0 KB");
+    assert.equal(formatPdfMeta(1, 0, 512), "PDF · Page 1 · 512 B");
+  });
+
+  it("loads local PDF preview, paginates, and ignores stale rapid page-flip responses", async () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k1", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    const cx = makeAsyncCx();
+
+    const resolvers = [];
+    let readTextCalled = false;
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      readTextFile: async () => { readTextCalled = true; return "%PDF-1.4\0"; },
+      exec: async () => new Promise(resolve => resolvers.push(resolve)),
+    };
+
+    try {
+      f.show("docs/manual.pdf", cx);
+      assert.equal(readTextCalled, false);
+      assert.equal(resolvers.length, 1);
+      resolvers[0]({ code: 0, stdout: "5|20480|100:20480\n", stderr: "" });
+      await cx.pending.at(-1);
+
+      assert.ok(f.pdfSrc && f.pdfSrc.endsWith(".png"));
+      assert.equal(f.pdfPage, 1);
+      assert.equal(f.pdfPageCount, 5);
+      assert.equal(f.pdfStamp, "100:20480");
+      assert.equal(f.fileError, null);
+
+      // Rapid page flip: request page 2 then immediately page 3; page 2 resolves AFTER page 3
+      f.goPdfPage(2, cx);
+      f.goPdfPage(3, cx);
+      assert.equal(resolvers.length, 3);
+      resolvers[2]({ code: 0, stdout: "5|20480|100:20480\n", stderr: "" });
+      await cx.pending[2];
+      assert.equal(f.pdfPage, 3);
+      const page3Src = f.pdfSrc;
+
+      resolvers[1]({ code: 0, stdout: "5|20480|100:20480\n", stderr: "" });
+      await cx.pending[1];
+      assert.equal(f.pdfPage, 3);
+      assert.equal(f.pdfSrc, page3Src);
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("renders remote Linux/SSH PDF via base64 stdout and writes PNG locally", async () => {
+    currentPlatform = "windows";
+    const f = makeFiles({ root: "/home/dev/repo", on: "ssh:box" });
+    f.context = { key: "k-remote", cwd: f.root, on: "ssh:box" };
+    f.current = ctx => ctx === f.context;
+    const written = [];
+    f.writeLocalPreviewBase64 = async (dir, name, b64) => {
+      written.push({ dir, name, bytes: Buffer.from(b64, "base64") });
+    };
+    const cx = makeAsyncCx();
+
+    const execCalls = [];
+    const fakePngB64 = Buffer.from([137, 80, 78, 71]).toString("base64");
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async (cmd, args, opts) => {
+        execCalls.push({ cmd, args, opts });
+        return { code: 0, stdout: `3|4096|1700:4096\n${fakePngB64}\n`, stderr: "" };
+      },
+    };
+
+    try {
+      f.show("spec.pdf", cx);
+      await cx.pending.at(-1);
+
+      assert.equal(execCalls.length, 1);
+      assert.equal(execCalls[0].cmd, "sh");
+      assert.equal(execCalls[0].opts.on, "ssh:box");
+      assert.equal(written.length, 1);
+      assert.deepEqual([...written[0].bytes], [137, 80, 78, 71]);
+      assert.ok(f.pdfSrc.endsWith(".png"));
+      assert.equal(f.pdfPage, 1);
+      assert.equal(f.pdfPageCount, 3);
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("falls back to pdftotext when no visual renderer is installed and keeps PDF text read-only", async () => {
+    currentPlatform = "linux";
+    const f = makeFiles({ root: "/home/dev/repo" });
+    f.context = { key: "k-linux", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    const cx = makeAsyncCx();
+
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async (cmd, args) => {
+        if (cmd === "sh" && args[1]?.includes("NO_RENDERER")) {
+          return { code: 2, stdout: "", stderr: "NO_RENDERER" };
+        }
+        return { code: 0, stdout: "Extracted PDF text\nPage 1", stderr: "" };
+      },
+    };
+
+    try {
+      f.show("notes.pdf", cx);
+      await cx.pending.at(-1);
+
+      assert.equal(f.pdfSrc, null);
+      assert.equal(f.pdfRaw, true);
+      assert.equal(f.fileError, null);
+      assert.ok(f.code);
+      assert.equal(f.code.readOnly, true);
+      assert.equal(f.code.value(), "Extracted PDF text\nPage 1");
+      assert.equal(f.fileDirty, false);
+      assert.deepEqual(f.getPreviewSelection(), {
+        selected: "",
+        full: "Extracted PDF text\nPage 1",
+        canSelectAll: true,
+      });
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("toggles between visual PDF preview and lazy read-only Text mode", async () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k-toggle", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    const cx = makeAsyncCx();
+
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async cmd => {
+        if (cmd === "pdftotext") return { code: 0, stdout: "Hello PDF text", stderr: "" };
+        return { code: 0, stdout: "2|1024|55:1024\n", stderr: "" };
+      },
+    };
+
+    try {
+      f.show("guide.pdf", cx);
+      await cx.pending.at(-1);
+      assert.equal(f.pdfRaw, false);
+      assert.deepEqual(f.getPreviewSelection(), { selected: "", full: "", canSelectAll: false });
+
+      f.togglePdfMode(cx);
+      await cx.pending.at(-1);
+      assert.equal(f.pdfRaw, true);
+      assert.equal(f.code.readOnly, true);
+      assert.equal(f.code.value(), "Hello PDF text");
+      assert.equal(f.getPreviewSelection().full, "Hello PDF text");
+
+      f.togglePdfMode(cx);
+      assert.equal(f.pdfRaw, false);
+      assert.deepEqual(f.getPreviewSelection(), { selected: "", full: "", canSelectAll: false });
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("refreshOpenFile keeps unchanged PDF, reloads modified PDF, and clears deleted PDF", async () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k-ref", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    f.file = "report.pdf";
+    f.fileError = null;
+    f.pdfSrc = "mods/files-edited/.preview/pdf-1.png";
+    f.pdfPage = 2;
+    f.pdfPageCount = 4;
+    f.pdfStamp = "100:20480";
+    const cx = makeAsyncCx();
+
+    let readTextCalled = false;
+    let stampOut = "100:20480\n";
+    let renderCalls = 0;
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      readTextFile: async () => { readTextCalled = true; return "\0binary"; },
+      exec: async (_cmd, args) => {
+        const script = args[args.length - 1] || "";
+        if (script.includes("LastWriteTimeUtc.Ticks, $i.Length")) {
+          return { code: 0, stdout: stampOut, stderr: "" };
+        }
+        renderCalls += 1;
+        return { code: 0, stdout: "4|22000|200:22000\n", stderr: "" };
+      },
+    };
+
+    try {
+      // Unchanged stamp: skips reload
+      f.refreshOpenFile(f.context, f.root, null, cx);
+      await cx.pending.at(-1);
+      assert.equal(readTextCalled, false);
+      assert.equal(renderCalls, 0);
+      assert.equal(f.fileError, null);
+      assert.equal(f.pdfPage, 2);
+
+      // Modified stamp: reloads current page
+      stampOut = "200:22000\n";
+      f.refreshOpenFile(f.context, f.root, null, cx);
+      await cx.pending.at(-1);
+      assert.equal(renderCalls, 1);
+      assert.equal(f.pdfStamp, "200:22000");
+      assert.equal(f.pdfPage, 2);
+
+      // Deleted file: clears preview cleanly
+      stampOut = "";
+      f.refreshOpenFile(f.context, f.root, null, cx);
+      await cx.pending.at(-1);
+      assert.equal(f.pdfSrc, null);
+      assert.equal(f.fileError, "This file is no longer available");
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("refreshOpenPdf in text-fallback mode avoids visual retries and clears pdfRaw on delete", async () => {
+    currentPlatform = "linux";
+    const f = makeFiles({ root: "/home/dev/repo" });
+    f.context = { key: "k-fb", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    const cx = makeAsyncCx();
+
+    let visualCalls = 0;
+    let textCalls = 0;
+    let stampOut = "500:1024\n";
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async (cmd, args) => {
+        if (cmd === "pdftotext") {
+          textCalls += 1;
+          return { code: 0, stdout: `Text v${textCalls}`, stderr: "" };
+        }
+        if (args[2] === "files-stat") {
+          return { code: 0, stdout: stampOut, stderr: "" };
+        }
+        visualCalls += 1;
+        return { code: 2, stdout: "", stderr: "NO_RENDERER" };
+      },
+    };
+
+    try {
+      f.show("notes.pdf", cx);
+      await cx.pending.at(-1);
+      assert.equal(visualCalls, 1);
+      assert.equal(textCalls, 1);
+      assert.equal(f.pdfRaw, true);
+      assert.equal(f.pdfStamp, "500:1024");
+
+      // Refresh with same stamp: neither visual nor text should re-run
+      f.refreshOpenFile(f.context, f.root, null, cx);
+      await cx.pending.at(-1);
+      assert.equal(visualCalls, 1);
+      assert.equal(textCalls, 1);
+
+      // Refresh with changed stamp: re-extracts text without retrying visual renderer
+      stampOut = "600:2048\n";
+      f.refreshOpenFile(f.context, f.root, null, cx);
+      await cx.pending.at(-1);
+      assert.equal(visualCalls, 1);
+      assert.equal(textCalls, 2);
+      assert.equal(f.code.value(), "Text v2");
+
+      // Deleted while in Text mode: clears pdfRaw so fileError is shown
+      stampOut = "";
+      f.refreshOpenFile(f.context, f.root, null, cx);
+      await cx.pending.at(-1);
+      assert.equal(f.pdfRaw, false);
+      assert.equal(f.code, null);
+      assert.equal(f.fileError, "This file is no longer available");
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("togglePdfMode deduplicates in-flight pdftotext calls", async () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k-dedup", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    f.file = "guide.pdf";
+    f.pdfSrc = "mods/files-edited/.preview/pdf-1.png";
+    f.pdfRaw = false;
+    f.pdfTextLoaded = false;
+    const cx = makeAsyncCx();
+
+    const resolvers = [];
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async () => new Promise(resolve => resolvers.push(resolve)),
+    };
+
+    try {
+      f.togglePdfMode(cx); // -> Text (starts extraction)
+      f.togglePdfMode(cx); // -> Preview
+      f.togglePdfMode(cx); // -> Text again while first extraction is still in flight
+      assert.equal(resolvers.length, 1);
+      resolvers[0]({ code: 0, stdout: "Deduped text", stderr: "" });
+      await cx.pending.at(-1);
+      assert.equal(f.code.value(), "Deduped text");
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
   });
 });

@@ -7,8 +7,16 @@ export class InputState {
 }
 export const Input = { new: () => ({}) };
 export class EditorState {
-  static new() {
-    return {};
+  static new(opts = {}) {
+    let val = opts.value ?? "";
+    return {
+      readOnly: Boolean(opts.readonly),
+      value: () => val,
+      set_value: v => { val = v; },
+      selected_range: () => ({ start: 0, end: 0 }),
+      on: () => {},
+      release: () => {},
+    };
   }
 }
 export const Editor = { new: () => ({}) };
