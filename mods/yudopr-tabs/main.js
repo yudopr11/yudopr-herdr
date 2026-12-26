@@ -8,6 +8,19 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
 
+export function isPathLikeTitle(title) {
+  return /^[~/]|^[A-Za-z]:[\\/]|^\\\\/.test((title ?? "").replace(/^[^\p{L}\p{N}~/\\]+/u, ""));
+}
+
+function buildLeadPaneMap(allPanes) {
+  const leads = new Map();
+  for (const p of allPanes) {
+    const prev = leads.get(p.tab);
+    if (!prev || (!prev.program?.agent && p.program?.agent)) leads.set(p.tab, p);
+  }
+  return leads;
+}
+
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
 function label(tab, lead) {
@@ -16,7 +29,7 @@ function label(tab, lead) {
   if (!lead?.program?.agent) return base;
   const live = clean(lead.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const path = isPathLikeTitle(lead.title);
   const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
@@ -92,8 +105,7 @@ export default class Tabs extends View {
     return { left, right };
   }
 
-  savePanel(space, value) {
-    const panels = savedPanels();
+  savePanel(space, value, panels = savedPanels()) {
     if (checking() || panels[space] === value) return;
     localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
   }
@@ -166,7 +178,8 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
-    const stored = savedPanels()[space.id];
+    const panels = savedPanels();
+    const stored = panels[space.id];
     if (space.id !== this.space) {
       const switching = this.space !== undefined;
       this.space = space.id;
@@ -180,15 +193,17 @@ export default class Tabs extends View {
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
     // Keep choices for panels available in a different composition.
-    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
-      this.savePanel(space.id, now);
+    if (stored !== now && (now !== null || typeof stored !== "string" || enabled.includes(stored))) {
+      this.savePanel(space.id, now, panels);
     }
   }
 
   renderMenu(t) {
     const close = () => closeOverlay(props().overlay);
-    const allPanes = panes();
+    const leads = buildLeadPaneMap(panes());
     const tabs = (spaces().find(s => s.active)?.tabs ?? []).filter(tab => this.menu.ids.includes(tab.id));
+    if (tabs.length) this.menu.at = Math.min(this.menu.at, tabs.length - 1);
+    else this.menu.at = 0;
     const pick = tab => { close(); run("tab.select", { id: tab.id }); };
     return v_flex().id("hidden-tabs").track_focus(this.menu.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
       .when(tabs.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.menu.scroll))
@@ -204,7 +219,7 @@ export default class Tabs extends View {
         cx.notify();
       })
       .children(tabs.map((tab, i) => {
-        const lead = allPanes.find(p => p.tab === tab.id && p.program?.agent) ?? allPanes.find(p => p.tab === tab.id);
+        const lead = leads.get(tab.id);
         const program = lead?.program;
         return h_flex().id(`hidden-tab-${tab.id}`).h(31).px(8).gap(9).rounded(0).items_center().flex_none()
           .text_color(t.foreground).when(i === this.menu.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
@@ -224,6 +239,7 @@ export default class Tabs extends View {
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     const allPanes = panes();
+    const leads = buildLeadPaneMap(allPanes);
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
     this.syncSidebar(sidebar);
@@ -274,7 +290,7 @@ export default class Tabs extends View {
     const sheetInk = sheetColor && inkOn(sheetColor);
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const item = (c, i) => {
-      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
+      const lead = leads.get(c.id);
       const program = lead?.program;
       const name = label(c, lead);
       const programSheet = c.active && sheetColor;
@@ -289,7 +305,7 @@ export default class Tabs extends View {
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
-          else run("tab.select", { id: c.id });
+          else if (from === c.id) run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)

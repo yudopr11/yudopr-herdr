@@ -1,7 +1,7 @@
 // AI usage panel supporting `agy` (official `agy usage --json`) and `claude` (`claude -p /usage` limits + local stats cache).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, home, readTextFile, theme, window } from "herdr";
+import { checking, exec, home, readTextFile, theme, window } from "herdr";
 
 export const REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const CHECK_INTERVAL_MS = 60 * 1000;
@@ -111,21 +111,68 @@ export function shouldAutoRefresh(lastTriedAt, now, active, loading) {
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-// "Dec 25, 1:10am" or "1:10am", in this computer's time zone, as an ISO time.
-export function parseClaudeReset(text, now = Date.now()) {
+function localDateString(now = Date.now()) {
+  const d = new Date(now);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function buildResetDate(year, month, day, hours, minutes, isUtc) {
+  return isUtc
+    ? new Date(Date.UTC(year, month, day, hours, minutes))
+    : new Date(year, month, day, hours, minutes);
+}
+
+function baseDateParts(now, isUtc) {
+  const base = new Date(now);
+  if (isUtc) {
+    return { year: base.getUTCFullYear(), month: base.getUTCMonth(), day: base.getUTCDate() };
+  }
+  return { year: base.getFullYear(), month: base.getMonth(), day: base.getDate() };
+}
+
+// "Dec 25, 1:10am" or "1:10am", in local time (or UTC when tz is UTC/GMT), as an ISO time.
+export function parseClaudeReset(text, now = Date.now(), tz = "") {
   const m = /^(?:([a-z]{3})[a-z]* (\d{1,2})(?:,| at)? )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i.exec(String(text || "").trim());
   if (!m) return "";
-  const base = new Date(now);
+  const isUtc = /^(?:utc|gmt)$/i.test(String(tz || "").trim());
+  const base = baseDateParts(now, isUtc);
   const hours = Number(m[3]) % 12 + (m[5].toLowerCase() === "pm" ? 12 : 0);
-  const month = m[1] ? MONTHS.indexOf(m[1].toLowerCase()) : base.getMonth();
+  const minutes = Number(m[4] || 0);
+  const month = m[1] ? MONTHS.indexOf(m[1].toLowerCase()) : base.month;
   if (month < 0) return "";
-  const day = m[2] ? Number(m[2]) : base.getDate();
-  const at = new Date(base.getFullYear(), month, day, hours, Number(m[4] || 0));
+  const day = m[2] ? Number(m[2]) : base.day;
+  let at = buildResetDate(base.year, month, day, hours, minutes, isUtc);
   const dayMs = 24 * 60 * 60 * 1000;
-  if (!m[1] && at.getTime() < now - 60 * 1000) at.setDate(at.getDate() + 1);
-  // The text has no year: a date far in the past is next year's.
-  else if (m[1] && at.getTime() < now - 180 * dayMs) at.setFullYear(at.getFullYear() + 1);
+  if (!m[1] && at.getTime() < now - 60 * 1000) {
+    at = buildResetDate(base.year, month, day + 1, hours, minutes, isUtc);
+  } else if (m[1] && at.getTime() < now - 180 * dayMs) {
+    at = buildResetDate(base.year + 1, month, day, hours, minutes, isUtc);
+  }
   return at.toISOString();
+}
+
+function parseClaudeUsageLine(line, now) {
+  const m = /^Current (session|week)(?: \(([^)]+)\))?: (\d+(?:\.\d+)?)% used(.*)$/i.exec(line.trim());
+  if (!m) return null;
+  const session = m[1].toLowerCase() === "session";
+  const name = session || !m[2] || /^all models$/i.test(m[2]) ? "All models" : m[2];
+  const tail = m[4].trim().replace(/^\((.*)\)$/, "$1").trim();
+  const reset = /resets (.+?)(?: \(([^)]*)\))?$/i.exec(tail);
+  const remainingFraction = 1 - Number(m[3]) / 100;
+  return {
+    name,
+    bucket: {
+      id: `claude-${name}-${session ? "5h" : "weekly"}`,
+      label: session ? "5h" : "Week",
+      window: session ? "5h" : "weekly",
+      percent: clampPercent(remainingFraction),
+      remainingFraction,
+      resetTime: reset ? parseClaudeReset(reset[1], now, reset[2] || "") : "",
+    },
+  };
 }
 
 // Reads the limits from `claude -p /usage --output-format json`; shows what is left, like agy.
@@ -139,23 +186,11 @@ export function parseClaudeUsage(stdout, now = Date.now()) {
   if (parsed?.is_error) throw new Error(String(parsed.result || "claude /usage failed"));
   const groups = new Map();
   for (const line of String(parsed?.result || "").split(/\r?\n/)) {
-    const m = /^Current (session|week)(?: \(([^)]+)\))?: (\d+(?:\.\d+)?)% used(.*)$/i.exec(line.trim());
-    if (!m) continue;
-    const session = m[1].toLowerCase() === "session";
-    const name = session || !m[2] || /^all models$/i.test(m[2]) ? "All models" : m[2];
-    const reset = /resets (.+?)(?: \([^)]*\))?$/i.exec(m[4]);
-    const remainingFraction = 1 - Number(m[3]) / 100;
-    if (!groups.has(name)) groups.set(name, { name, buckets: [] });
-    groups.get(name).buckets.push({
-      id: `claude-${name}-${session ? "5h" : "weekly"}`,
-      label: session ? "5h" : "Week",
-      window: session ? "5h" : "weekly",
-      percent: clampPercent(remainingFraction),
-      remainingFraction,
-      resetTime: reset ? parseClaudeReset(reset[1], now) : "",
-    });
+    const item = parseClaudeUsageLine(line, now);
+    if (!item) continue;
+    if (!groups.has(item.name)) groups.set(item.name, { name: item.name, buckets: [] });
+    groups.get(item.name).buckets.push(item.bucket);
   }
-  // Without limits, the CLI's first line says why (signed out, API billing, ...).
   const note = groups.size ? "" : String(parsed?.result || "").trim().split(/\r?\n/)[0];
   return { groups: Array.from(groups.values()), note };
 }
@@ -199,7 +234,7 @@ function sumModelTokens(entry) {
   );
 }
 
-export function parseClaudeStats(raw, todayStr = new Date().toISOString().slice(0, 10)) {
+export function parseClaudeStats(raw, todayStr = localDateString()) {
   if (!raw || typeof raw !== "string") return null;
   let parsed;
   try {
@@ -270,6 +305,7 @@ export default class Usage extends View {
     this.pickerOpen = false;
     this.agy = { version: "", groups: [], loading: false, error: null, lastLoadedAt: 0, lastTriedAt: 0 };
     this.claude = { installed: false, version: "", groups: [], note: "", limitsError: null, stats: null, loading: false, error: null, lastLoadedAt: 0, lastTriedAt: 0 };
+    if (checking()) return;
     this.refreshEnabled(cx);
     cx.timer.every(CHECK_INTERVAL_MS, innerCx => this.refreshIfDue(innerCx));
   }
@@ -299,9 +335,9 @@ export default class Usage extends View {
   }
 
   refreshProviderIfEmpty(provider, cx) {
-    if (provider === "agy" && !this.agy.lastLoadedAt && !this.agy.loading) {
+    if (provider === "agy" && !this.agy.lastTriedAt && !this.agy.loading) {
       this.refreshAgy(cx);
-    } else if (provider === "claude" && !this.claude.lastLoadedAt && !this.claude.loading) {
+    } else if (provider === "claude" && !this.claude.lastTriedAt && !this.claude.loading) {
       this.refreshClaude(cx);
     }
   }
@@ -337,7 +373,9 @@ export default class Usage extends View {
         const [res, version] = await Promise.all([
           exec("agy", ["usage", "--json"], { timeout: 15000 }),
           // Only a label: a failure here must not hide the limits.
-          exec("agy", ["--version"], { timeout: 8000 }).catch(() => null),
+          this.agy.version
+            ? Promise.resolve(null)
+            : exec("agy", ["--version"], { timeout: 8000 }).catch(() => null),
         ]);
         if (version?.code === 0) this.agy.version = formatAgyVersion(version.stdout) || this.agy.version;
         if (res?.code !== 0) {
@@ -365,7 +403,9 @@ export default class Usage extends View {
       try {
         // The version is only a label: unless claude is missing, a failure must not hide the limits.
         const [res] = await Promise.all([
-          exec("claude", ["--version"], { timeout: 8000 }).catch(e => ({ code: -1, stderr: String(e?.message || e) })),
+          this.claude.version
+            ? Promise.resolve(null)
+            : exec("claude", ["--version"], { timeout: 8000 }).catch(e => ({ code: -1, stderr: String(e?.message || e) })),
           this.loadClaudeLimits(),
         ]);
         if (res?.code === 0) this.claude.version = String(res.stdout || "").trim().split(/\r?\n/)[0];
@@ -391,9 +431,15 @@ export default class Usage extends View {
       // /usage is answered by the CLI itself: no model call, no tokens. Safe mode skips hooks and MCP servers.
       const res = await exec("claude", ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode"], { cwd: home(), timeout: 60000 });
       if (res?.code !== 0 && !res?.stdout) throw new Error(res?.stderr || "claude /usage failed");
-      const { groups, note } = parseClaudeUsage(res.stdout);
-      this.claude.groups = groups;
-      this.claude.note = note;
+      let parsed;
+      try {
+        parsed = parseClaudeUsage(res.stdout);
+      } catch (parseErr) {
+        if (res?.code !== 0) throw new Error(res?.stderr || res?.stdout || "claude /usage failed");
+        throw parseErr;
+      }
+      this.claude.groups = parsed.groups;
+      this.claude.note = parsed.note;
       this.claude.limitsError = null;
     } catch (e) {
       this.claude.limitsError = String(e?.message || e).trim().split(/\r?\n/)[0];
@@ -544,12 +590,12 @@ export default class Usage extends View {
       );
   }
 
-  renderBucket(bucket, t, now) {
+  renderBucket(bucket, t, now, keyPrefix = "") {
     const barColor = usageBarColor(bucket.percent, t);
     const pctColor = bucket.percent <= 40 ? barColor : t.foreground;
     const reset = formatResetIn(bucket.resetTime, now);
     return h_flex()
-      .id(`usage-bucket-${bucket.id}`)
+      .id(`usage-bucket-${keyPrefix}${bucket.id}`)
       .gap(8)
       .items_center()
       .child(div().w(34).flex_none().text_size(11).text_color(t.dim).child(bucket.label))
@@ -598,11 +644,11 @@ export default class Usage extends View {
 
   renderGroups(groups, t) {
     const now = Date.now();
-    return groups.map(group =>
+    return groups.map((group, gi) =>
       v_flex()
         .gap(5)
         .child(div().text_size(11).font_medium().text_color(t.muted).truncate().child(`${group.name} · % left`))
-        .children(group.buckets.map(bucket => this.renderBucket(bucket, t, now)))
+        .children(group.buckets.map((bucket, bi) => this.renderBucket(bucket, t, now, `${gi}-${bi}-`)))
     );
   }
 

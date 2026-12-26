@@ -28,7 +28,7 @@ function labelsFor(list) {
     const lead = many ? a : leads.get(a.tab);
     const program = lead?.program?.name;
     const live = clean(lead?.title);
-    const path = /^[~/]|^[A-Za-z]:\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+    const path = /^[~/]|^[A-Za-z]:[\\/]|^\\\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/\\]+/u, ""));
     const telling = live && live !== (lead?.terminal ?? lead?.address) && live !== program && !path && !live.includes("@") && live.toLowerCase() !== lead?.program?.key;
     let label = a.title || a.program?.name || "";
     if (tab) label = (tab.name === program || !tab.named || many) && telling ? live : tab.name;
@@ -78,15 +78,34 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
+export function buildHelperTree(families, listed, parent, lead = [], visited = new Set([parent])) {
+  const members = families.get(parent) ?? [];
+  return members.flatMap((k, i) => {
+    if (visited.has(k.address)) return [];
+    const nextVisited = new Set(visited);
+    nextVisited.add(k.address);
+    const last = i === members.length - 1;
+    let fallbackStatus = k.status;
+    if (k.status === "error") fallbackStatus = "blocked";
+    else if (k.status === "done") fallbackStatus = "idle";
+    const status = listed.get(k.address) ?? fallbackStatus;
+    return [
+      { terminal: k, status, lines: [...lead, last ? "└" : "├"] },
+      ...buildHelperTree(families, listed, k.address, [...lead, last ? "" : "│"], nextVisited),
+    ];
+  });
+}
+
 export class AgentList {
   constructor(cx, persist) {
     this.persist = persist;
-    this.idleOpen = localStorage.getItem("idle.open") === "true";
+    const store = typeof localStorage !== "undefined" ? localStorage : null;
+    this.idleOpen = store?.getItem("idle.open") === "true";
     this.folded = new Set();
     this.pendingPins = new Map();
     this.writingPins = new Set();
     this.restoringPins = new Set();
-    try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
+    try { this.changed = JSON.parse(store?.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
 
@@ -160,12 +179,15 @@ export class AgentList {
     });
   }
 
+  isUnchangedEntry(previous, status) {
+    return Boolean(previous && (previous.s ?? previous.status) === status && typeof previous.at === "number");
+  }
+
   track(list, now) {
     let dirty = false;
     for (const a of list) {
       const status = a.status === "done" ? "idle" : a.status;
-      const previous = this.changed[a.address];
-      if ((previous?.s ?? previous?.status) === status) continue;
+      if (this.isUnchangedEntry(this.changed[a.address], status)) continue;
       this.changed[a.address] = { s: status, at: now };
       dirty = true;
     }
@@ -268,18 +290,7 @@ export class AgentList {
       if (!families.has(k.parent)) families.set(k.parent, []);
       families.get(k.parent).push(k);
     }
-    const tree = (parent, lead = []) => {
-      const members = families.get(parent) ?? [];
-      return members.flatMap((k, i) => {
-        const last = i === members.length - 1;
-        let fallbackStatus = k.status;
-        if (k.status === "error") fallbackStatus = "blocked";
-        else if (k.status === "done") fallbackStatus = "idle";
-        const status = listed.get(k.address) ?? fallbackStatus;
-        return [{ terminal: k, status, lines: [...lead, last ? "└" : "├"] }, ...tree(k.address, [...lead, last ? "" : "│"])];
-      });
-    };
-    const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
+    const helpers = new Map(list.map(a => [a.address, buildHelperTree(families, listed, a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
     const status = a => [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
       .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
@@ -312,10 +323,11 @@ export class AgentList {
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(item);
       else groups.push({ id, label: byPriority ? sections[section] : agent.space_name, members: [item], state: byPriority ? section : null });
     }
+    const choices = helperChoices();
     return groups.flatMap(({ id, label, members, state }) => {
       const idle = state === "idle";
       const open = idle ? this.idleOpen : !this.folded.has(id);
-      const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
+      const top = members.reduce((top, { state: s }) => urgency(s) > urgency(top) ? s : top, null);
       const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
@@ -331,7 +343,6 @@ export class AgentList {
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
-      const choices = helperChoices();
       if (!open) return [header];
       return [header, ...members.flatMap(({ agent: a }) => {
         const kids = helpers.get(a.address);

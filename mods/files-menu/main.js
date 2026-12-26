@@ -39,6 +39,11 @@ export default class FilesMenu extends View {
     cx.notify();
   }
 
+  releaseInput() {
+    this.input?.release?.();
+    this.input = null;
+  }
+
   submitPrompt() {
     const trimmed = this.text.trim();
     if (!trimmed) return;
@@ -47,6 +52,7 @@ export default class FilesMenu extends View {
     const mode = this.promptMode ?? p.mode;
     const handlers = { "new-file": data?.onNewFile, "new-folder": data?.onNewFolder, rename: data?.onRename };
     const fn = handlers[mode];
+    this.releaseInput();
     if (p.token) bus.delete(p.token);
     if (p.overlay) closeOverlay(p.overlay);
     if (fn) fn(trimmed);
@@ -57,10 +63,17 @@ export default class FilesMenu extends View {
     return bus.get(p.token) ?? null;
   }
 
-  close() {
+  dismiss() {
     const p = props() ?? {};
+    this.releaseInput();
     if (p.token && !p.keepToken) bus.delete(p.token);
     if (p.overlay) closeOverlay(p.overlay);
+  }
+
+  close() {
+    const p = props() ?? {};
+    this.releaseInput();
+    if (p.token && !p.keepToken) bus.delete(p.token);
   }
 
   previewMenuItems(data) {
@@ -167,7 +180,7 @@ export default class FilesMenu extends View {
     };
     const onKey = (e, keyCx) => {
       if (!selectable.length) return;
-      if (e.key === "escape") this.close();
+      if (e.key === "escape") this.dismiss();
       else if (e.key === "down") { this.index = (this.index + 1) % selectable.length; keyCx.notify(); }
       else if (e.key === "up") { this.index = (this.index - 1 + selectable.length) % selectable.length; keyCx.notify(); }
       else if (e.key === "enter") runItem(selectable[this.index], keyCx);
@@ -178,7 +191,7 @@ export default class FilesMenu extends View {
     return v_flex()
       .id("files-ctx-menu")
       .track_focus(this.handle)
-      .on_mouse_down_out(() => this.close())
+      .on_mouse_down_out(() => this.dismiss())
       .on_key_down(onKey)
       .w(210)
       .py(4)
@@ -223,10 +236,10 @@ export default class FilesMenu extends View {
     return v_flex()
       .id("files-confirm-delete")
       .track_focus(this.handle)
-      .on_mouse_down_out(() => this.close())
+      .on_mouse_down_out(() => this.dismiss())
       .on_key_down((e, keyCx) => {
         if (e.key === "enter") confirm(keyCx);
-        else if (e.key === "escape") this.close();
+        else if (e.key === "escape") this.dismiss();
         else return;
         keyCx.stop_propagation();
       })
@@ -243,7 +256,7 @@ export default class FilesMenu extends View {
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(div().max_h(120).overflow_y_scrollbar().text_size(11.5).text_color(t.muted).child(detail))
       .child(h_flex().justify_end().gap(8).text_size(12)
-        .child(btn("del-cancel", "Cancel", t.raised, t.foreground, () => this.close()))
+        .child(btn("del-cancel", "Cancel", t.raised, t.foreground, () => this.dismiss()))
         .child(btn("del-yes", "Delete", t.ansi1, t.background, (_e, clickCx) => confirm(clickCx))));
   }
 
@@ -263,9 +276,9 @@ export default class FilesMenu extends View {
     return v_flex()
       .id("files-prompt")
       .track_focus(this.handle)
-      .on_mouse_down_out(() => this.close())
+      .on_mouse_down_out(() => this.dismiss())
       .on_key_down((e, keyCx) => {
-        if (e.key === "escape") { this.close(); keyCx.stop_propagation(); }
+        if (e.key === "escape") { this.dismiss(); keyCx.stop_propagation(); }
       })
       .when(isDialog, el => el.size_full())
       .when(!isDialog, el => el.w(280).border_1().border_color(t.border))
@@ -279,7 +292,7 @@ export default class FilesMenu extends View {
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(Input.new(this.input).h(32).px(9).rounded(0).border_1().border_color(t.accent).bg(t.background).text_size(12.5).text_color(t.foreground))
       .child(h_flex().justify_end().gap(8).text_size(12)
-        .child(btn("pm-cancel", "Cancel", t.raised, t.foreground, () => this.close()))
+        .child(btn("pm-cancel", "Cancel", t.raised, t.foreground, () => this.dismiss()))
         .child(btn("pm-save", actionLabel, t.solid, t.solid_foreground, () => this.submitPrompt())));
   }
 

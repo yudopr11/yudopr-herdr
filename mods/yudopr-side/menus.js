@@ -79,7 +79,9 @@ export class SidebarMenu {
           exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
         ]);
         if (top.code === 0 && common.code === 0) {
-          this.git = common.stdout.replace(/\n$/, "") === `${top.stdout.replace(/\n$/, "")}/.git` ? "main" : "linked";
+          const topNorm = top.stdout.replace(/\r?\n$/, "").replace(/\\/g, "/");
+          const commonNorm = common.stdout.replace(/\r?\n$/, "").replace(/\\/g, "/");
+          this.git = commonNorm === `${topNorm}/.git` ? "main" : "linked";
           cx.notify();
         }
       } catch {}

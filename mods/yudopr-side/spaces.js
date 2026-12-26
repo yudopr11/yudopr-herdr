@@ -35,13 +35,15 @@ const RAIL_CELL = 32;
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
-const base = (path) => path.replace(/\/+$/, "").split("/").pop();
+export const normalizeGitPath = (raw) => String(raw ?? "").replace(/\r?\n$/, "").replace(/\\/g, "/");
+const base = (path) => normalizeGitPath(path).replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
 // name, or the folder holding a hidden bare repo (<project>/.bare).
-const repoName = (common) => {
-  if (common.endsWith("/.git")) return base(common.slice(0, -5));
-  const own = base(common);
-  return own === ".bare" ? base(common.slice(0, -own.length - 1)) : own.replace(/\.git$/, "");
+export const repoName = (common) => {
+  const norm = normalizeGitPath(common);
+  if (norm.endsWith("/.git")) return base(norm.slice(0, -5));
+  const own = base(norm);
+  return own === ".bare" ? base(norm.slice(0, -own.length - 1)) : own.replace(/\.git$/, "");
 };
 // Changes made outside Herdr (an editor's save, a commit in another app): looked
 // for this often, in repos the list shows, while the window is in front.
@@ -220,12 +222,17 @@ export class SpaceList {
   }
 
   refreshMachines(cx) {
+    if (this.refreshingMachines) return;
+    this.refreshingMachines = true;
     cx.spawn(async cx => {
+      let changed = false;
       try {
         const known = await coreMachines();
         if (known) {
+          const prev = JSON.stringify(this.machines);
           this.machines = known;
           this.machinesLoaded = true;
+          changed = prev !== JSON.stringify(known);
           // Another version may have re-paired the machine while this store was inactive.
           let repaired = false;
           for (const machine of known) {
@@ -234,10 +241,15 @@ export class SpaceList {
             delete this.reconnecting[machine.name];
             repaired = true;
           }
-          if (repaired) this.save("machines.reconnecting", this.reconnecting);
+          if (repaired) {
+            this.save("machines.reconnecting", this.reconnecting);
+            changed = true;
+          }
         }
-      } catch {}
-      cx.notify();
+      } catch {} finally {
+        this.refreshingMachines = false;
+        if (changed) cx.notify();
+      }
     });
   }
 
@@ -294,16 +306,20 @@ export class SpaceList {
     if (this.refreshing) return;
     this.refreshing = true;
     cx.spawn(async (cx) => {
-      while (this.pending.size) {
-        const keys = [...this.pending];
-        this.pending.clear();
-        let next = 0;
-        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-          while (next < keys.length) await this.check(keys[next++], cx);
-        }));
+      try {
+        while (this.pending.size) {
+          const batch = [...this.pending];
+          this.pending.clear();
+          let next = 0;
+          await Promise.all(Array.from({ length: Math.min(AT_ONCE, batch.length) }, async () => {
+            while (next < batch.length) await this.check(batch[next++], cx);
+          }));
+          cx.notify();
+        }
+      } finally {
+        this.refreshing = false;
+        cx.notify();
       }
-      this.refreshing = false;
-      cx.notify();
     });
   }
 
@@ -328,7 +344,7 @@ export class SpaceList {
         return;
       }
       // The repo's own .git folder names it; a worktree's top differs from it.
-      const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
+      const top = normalizeGitPath(r.stdout), repo = normalizeGitPath(common.stdout);
       const [branch, counts] = await both(
         exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
         exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
@@ -337,7 +353,7 @@ export class SpaceList {
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
       const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
       this.git[key] = info;
-      if (!on) this.watch(repo, cx);
+      if (!on && Object.hasOwn(this.checked, key)) this.watch(repo, cx);
     } catch {
       // Couldn't ask (the machine is away): keep what it showed, look again later.
       this.git[key] ??= null;
@@ -354,6 +370,8 @@ export class SpaceList {
       try {
         for (;;) {
           await current;
+          if (this.watching.get(repo) !== current) return;
+          await cx.sleep(200);
           if (this.watching.get(repo) !== current) return;
           const mine = JSON.stringify([null, repo]);
           const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);

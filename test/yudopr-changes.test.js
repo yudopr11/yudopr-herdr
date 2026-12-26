@@ -222,4 +222,60 @@ describe("yudopr-changes runGitAction", () => {
     changes.unstageAll({ notify: () => {} });
     assert.deepEqual(calls, [[["reset", "HEAD", "--", "."]]]);
   });
+
+  it("load() does not overwrite History view when viewMode switches mid-flight", async () => {
+    const changes = new Changes();
+    const ctx = { key: "k1", on: null, dirtyAt: 0 };
+    changes.context = ctx;
+    changes.root = "D:\\Repo";
+    changes.hasHead = true;
+    changes.viewMode = "changes";
+    changes.open = "a.js";
+    changes.files = parseStatusFiles(["M  a.js"], {});
+    changes.current = c => c === ctx;
+    changes.rows = [{ kind: "", text: "commit diff" }];
+    changes.setLines = lines => { changes.rows = lines; };
+
+    let resolveDiff;
+    globalThis.__testHerdr = {
+      exec: () => new Promise(r => { resolveDiff = r; }),
+    };
+    try {
+      const p = changes.load("a.js", ctx, changes.diffSeq);
+      changes.viewMode = "history";
+      changes.rows = [{ kind: "", text: "commit diff" }];
+      resolveDiff({ code: 0, stdout: "@@ -1,1 +1,1 @@\n-old\n+new\n", stderr: "" });
+      await p;
+      assert.deepEqual(changes.rows, [{ kind: "", text: "commit diff" }]);
+    } finally {
+      delete globalThis.__testHerdr;
+    }
+  });
+
+  it("setViewMode('history') reloads the previously selected commit instead of leaving diff blank", () => {
+    const changes = new Changes();
+    changes.viewMode = "changes";
+    changes.commitsLoaded = true;
+    changes.commits = [{ hash: "abc123", short: "abc123", subject: "init", ago: "1m" }];
+    changes.selectedCommit = "abc123";
+    changes.setLines = () => {};
+    const picked = [];
+    changes.pickCommit = hash => { picked.push(hash); };
+
+    changes.setViewMode("history", { notify: () => {} });
+    assert.deepEqual(picked, ["abc123"]);
+  });
+
+  it("resetForVisit clears busy/action state so switching repos during push does not lock the new repo", () => {
+    const changes = new Changes();
+    changes.input = { set_value: () => {} };
+    changes.setLines = () => {};
+    changes.context = { key: "repoA", on: null, dirtyAt: 0, busy: true, action: "push" };
+    changes.busy = true;
+    changes.action = "push";
+
+    changes.resetForVisit("repoB", null);
+    assert.equal(changes.busy, false);
+    assert.equal(changes.action, null);
+  });
 });

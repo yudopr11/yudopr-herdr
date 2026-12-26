@@ -7,11 +7,15 @@ function icon(p, size, color) {
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
 
-function folder(cwd) {
+export function folder(cwd) {
   if (!cwd) return "";
-  const h = home();
-  if (cwd === h) return "~";
-  return cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
+  const h = (home() || "").replace(/[\\/]+$/, "");
+  if (!h) return cwd;
+  const normCwd = cwd.replace(/\\/g, "/");
+  const normHome = h.replace(/\\/g, "/");
+  if (normCwd === normHome) return "~";
+  if (normCwd.startsWith(normHome + "/")) return "~" + cwd.slice(h.length);
+  return cwd;
 }
 
 function programInk(theme, background) {

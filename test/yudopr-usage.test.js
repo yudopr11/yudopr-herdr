@@ -331,4 +331,87 @@ describe("yudopr-usage helpers", () => {
       assert.deepEqual(runs, [0, 10, 20, 30]);
     });
   }
+
+  it("skips live CLI exec and timer registration during herdr-app check", () => {
+    let execCalled = false;
+    let timerRegistered = false;
+    const cx = {
+      notify() {},
+      spawn() { execCalled = true; },
+      timer: { every() { timerRegistered = true; } },
+    };
+    globalThis.__testHerdr = { checking: true };
+    try {
+      const view = new Usage();
+      view.init({}, cx);
+      assert.equal(execCalled, false);
+      assert.equal(timerRegistered, false);
+    } finally {
+      delete globalThis.__testHerdr;
+    }
+  });
+
+  it("selectTab does not re-exec a failing CLI on every click and caches --version", async () => {
+    const calls = [];
+    const jobs = [];
+    const cx = { notify() {}, spawn: fn => jobs.push(fn(cx)), timer: { every() {} } };
+    globalThis.__testHerdr = {
+      exec: async (cmd, args) => {
+        calls.push(`${cmd} ${args[0]}`);
+        if (cmd === "claude") throw new Error("cannot start claude: program not found");
+        if (args[0] === "--version") return { code: 0, stdout: "1.2.3", stderr: "" };
+        return { code: 0, stdout: JSON.stringify({ command: { data: { groups: [] } } }), stderr: "" };
+      },
+    };
+    try {
+      const view = new Usage();
+      view.init({}, cx);
+      view.enabled = ["agy", "claude"];
+      await Promise.all(jobs);
+
+      // First switch to claude tries once and fails
+      view.selectTab("claude", cx);
+      await Promise.all(jobs);
+      const claudeCallsAfterFirst = calls.filter(c => c.startsWith("claude")).length;
+      assert.ok(claudeCallsAfterFirst > 0);
+
+      // Switching away and back must NOT re-exec failing claude
+      view.selectTab("agy", cx);
+      view.selectTab("claude", cx);
+      await Promise.all(jobs);
+      assert.equal(calls.filter(c => c.startsWith("claude")).length, claudeCallsAfterFirst);
+
+      // Second manual agy refresh must NOT re-run agy --version once cached
+      const verBefore = calls.filter(c => c === "agy --version").length;
+      view.refreshAgy(cx);
+      await Promise.all(jobs);
+      assert.equal(calls.filter(c => c === "agy --version").length, verBefore);
+    } finally {
+      delete globalThis.__testHerdr;
+    }
+  });
+
+  it("handles UTC reset times and surfaces stderr when non-zero claude /usage prints plain text", async () => {
+    const now = Date.UTC(2026, 11, 26, 10, 0, 0);
+    const out = JSON.stringify({ result: "Current session: 20% used (resets 12:30pm (UTC))" });
+    const parsed = parseClaudeUsage(out, now);
+    assert.equal(parsed.groups[0].buckets[0].resetTime, "2026-12-26T12:30:00.000Z");
+
+    const jobs = [];
+    const cx = { notify() {}, spawn: fn => jobs.push(fn(cx)), timer: { every() {} } };
+    globalThis.__testHerdr = {
+      exec: async (_cmd, args) => args[0] === "--version"
+        ? { code: 0, stdout: "2.1.0", stderr: "" }
+        : { code: 1, stdout: "plain text output", stderr: "real stderr failure" },
+    };
+    try {
+      const view = new Usage();
+      view.init({}, cx);
+      view.refreshClaude(cx);
+      await Promise.all(jobs);
+      assert.equal(view.claude.limitsError, "real stderr failure");
+    } finally {
+      delete globalThis.__testHerdr;
+    }
+  });
 });

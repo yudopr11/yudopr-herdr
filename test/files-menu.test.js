@@ -152,4 +152,18 @@ describe("FilesMenu.deleteCopy", () => {
     assert.match(menu.deleteCopy(1, false).heading, /Permanently delete/);
     assert.match(menu.deleteCopy(2, false).heading, /Permanently delete 2 items/);
   });
+
+  it("releases input on dismiss/close and host close() does not re-close overlay", () => {
+    const menu = new FilesMenu();
+    let released = 0;
+    menu.input = { release() { released += 1; } };
+    menu.close();
+    assert.equal(released, 1);
+    assert.equal(menu.input, null);
+
+    menu.input = { release() { released += 1; } };
+    menu.dismiss();
+    assert.equal(released, 2);
+    assert.equal(menu.input, null);
+  });
 });

@@ -1,5 +1,6 @@
 export const v_flex = () => ({});
 export const h_flex = () => ({});
+export const Button = { new: () => ({}) };
 export class InputState {
   static new() {
     return {};

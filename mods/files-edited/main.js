@@ -207,6 +207,14 @@ const psPath = s => s.replaceAll("/", "\\");
 const isMissingSh = e => String(e).includes("cannot start sh: program not found");
 const PER_FOLDER = 500, TOTAL = 5000;
 
+let previewSeq = 0;
+
+export function isValidEntryName(name) {
+  const s = String(name ?? "").trim();
+  if (!s || s === "." || s === "..") return false;
+  return !/[\\/]/.test(s);
+}
+
 export function isPdfFile(path) {
   return PDF_EXT.test(path ?? "");
 }
@@ -242,7 +250,6 @@ function buildWindowsPdfScript(srcPath, previewDir, dstPath, page) {
     `$src='${s}'; $dir='${d}'; $out='${out}'; $req=${pg}`,
     "if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw 'File not found' }",
     "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
-    "Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue",
     "$item = Get-Item -LiteralPath $src",
     "$ppm = Get-Command pdftoppm -ErrorAction SilentlyContinue",
     "if ($ppm) {",
@@ -289,7 +296,7 @@ const UNIX_LOCAL_PDF_SH = [
   'set -e',
   'dir="$1"; src="$2"; out="$3"; req="$4"',
   '[ -f "$src" ] || { echo "File not found" >&2; exit 1; }',
-  'mkdir -p "$dir" && rm -f "$dir"/*',
+  'mkdir -p "$dir"',
   'sz="$(wc -c < "$src" | tr -d " ")"',
   'st="$(stat -c "%Y:%s" "$src" 2>/dev/null || stat -f "%m:%z" "$src" 2>/dev/null || true)"',
   'pages=0',
@@ -327,28 +334,36 @@ const UNIX_REMOTE_PDF_SH = [
   'base64 < "$out" | tr -d "\\r\\n"; printf "\\n"',
 ].join("\n");
 
+const WIN_DIR_CMD = "chcp 65001>nul&dir /a:d /b 2>nul&echo __HERDR_FILES__&dir /a:-d /b 2>nul&exit /b 0";
+
+export function parseWindowsCmdDir(stdout) {
+  const out = [];
+  let inFiles = false;
+  for (const raw of String(stdout ?? "").split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (!line) continue;
+    if (!inFiles && line === "__HERDR_FILES__") { inFiles = true; continue; }
+    if (line === ".git") continue;
+    out.push({ name: line, dir: !inFiles });
+    if (out.length > PER_FOLDER) break;
+  }
+  return out;
+}
+
 async function windowsDirectory(path, on) {
-  // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
-  // Links keep directory attributes even when dangling; check their target.
-  // Other reparse points (OneDrive's folders) have no LinkType and are folders.
-  // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-  const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) try { @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { $_.Name -ne '.git' -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.LinkType -ne 'Junction')) } | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } catch [System.UnauthorizedAccessException] { '[]' } } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+  const r = await exec("cmd", ["/d", "/c", WIN_DIR_CMD], { cwd: psPath(path), on });
   if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-  let result = [];
-  try { result = JSON.parse(r.stdout || "[]"); }
-  catch { return []; }
-  return Array.isArray(result) ? result : [result];
+  return parseWindowsCmdDir(r.stdout);
 }
 
 async function windowsDirectories(paths, on) {
-  const literals = paths.map(p => `'${psQuote(p)}'`).join(",");
-  const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $out = @(); foreach ($p in @(${literals})) { try { $items = @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { $_.Name -ne '.git' -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.LinkType -ne 'Junction')) } | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }); $out += ,@{ ok=$true; items=$items } } catch [System.UnauthorizedAccessException] { $out += ,@{ ok=$true; items=@() } } catch { $out += ,@{ ok=$false; err=$_.Exception.Message } } }; ConvertTo-Json -InputObject $out -Depth 4 -Compress`;
-  const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list folders");
-  let result = [];
-  try { result = JSON.parse(r.stdout || "[]"); }
-  catch { return paths.map(() => ({ ok: true, items: [] })); }
-  return Array.isArray(result) ? result : [result];
+  return Promise.all(paths.map(async p => {
+    try {
+      return { ok: true, items: await windowsDirectory(p, on) };
+    } catch (e) {
+      return { ok: false, err: String(e?.message || e) };
+    }
+  }));
 }
 
 function parsePosixDirectories(stdout, count) {
@@ -757,9 +772,11 @@ export default class Files extends View {
     return true;
   }
 
-  async loadAndCheckFolder(path, context) {
+  async loadAndCheckFolder(path, context, cx) {
     await this.loadFolder(path, context);
-    if (!this.current(context) || !this.repoRoot || this.isPathIgnored(path)) return;
+    if (!this.current(context)) return;
+    cx?.notify?.();
+    if (!this.repoRoot || this.isPathIgnored(path)) return;
     const items = this.entries.get(path) ?? [];
     const extra = await checkIgnoredPaths(this.root, this.on, new Map([[path, items]]));
     if (!this.current(context) || !extra.size) return;
@@ -769,17 +786,16 @@ export default class Files extends View {
 
   toggle(path, cx) {
     if (this.folders.has(path)) {
-      for (const folder of Array.from(this.folders)) if (folder === path || folder.startsWith(path + "/")) {
-        this.folders.delete(folder);
-        this.entries.delete(folder);
+      for (const folder of Array.from(this.folders)) {
+        if (folder === path || folder.startsWith(path + "/")) this.folders.delete(folder);
       }
     } else {
       this.folders.add(path);
-      if (!this.entries.has(path) && !this.pending.has(path)) {
+      if (!this.pending.has(path)) {
         const context = this.context;
         this.pending.add(path);
         cx.spawn(async cx => {
-          try { await this.loadAndCheckFolder(path, context); }
+          try { await this.loadAndCheckFolder(path, context, cx); }
           catch (e) { if (this.current(context)) this.error = String(e); }
           finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
         });
@@ -859,7 +875,10 @@ export default class Files extends View {
   selectedList() {
     if (!this.selected.size) return [];
     const ordered = this.visiblePaths.filter(p => this.selected.has(p));
-    for (const p of this.selected) if (!ordered.includes(p)) ordered.push(p);
+    const seen = new Set(ordered);
+    for (const p of this.selected) {
+      if (!seen.has(p)) ordered.push(p);
+    }
     return ordered;
   }
 
@@ -1019,6 +1038,11 @@ export default class Files extends View {
   }
 
   async createNewFile(parentDir, name, cx, target = this.actionTarget()) {
+    if (!isValidEntryName(name)) {
+      this.showNotice("Invalid file name", "error", 2500);
+      cx.notify();
+      return;
+    }
     const rel = parentDir ? `${parentDir}/${name}` : name;
     const full = this.resolveTargetPath(rel, target);
     const { context, on } = target;
@@ -1059,6 +1083,11 @@ export default class Files extends View {
   }
 
   async createNewFolder(parentDir, name, cx, target = this.actionTarget()) {
+    if (!isValidEntryName(name)) {
+      this.showNotice("Invalid folder name", "error", 2500);
+      cx.notify();
+      return;
+    }
     const rel = parentDir ? `${parentDir}/${name}` : name;
     const full = this.resolveTargetPath(rel, target);
     const { context, on } = target;
@@ -1102,8 +1131,13 @@ export default class Files extends View {
       return exec("powershell", ["-NoProfile", "-Command", cmd], { on });
     };
     if (winLocal) return runPs();
+    const oldBase = fullOld.split(/[\\/]/).pop() ?? "";
+    const caseOnly = oldBase !== newName && oldBase.toLowerCase() === newName.toLowerCase();
+    const posixScript = caseOnly
+      ? 'tmp="$1.tmp-$$"; mv -- "$1" "$tmp" && mv -- "$tmp" "$2"'
+      : 'if [ -e "$2" ] || [ -L "$2" ]; then echo "Already exists" >&2; exit 1; fi; mv -- "$1" "$2"';
     try {
-      return await exec("sh", ["-c", 'if [ -e "$2" ] || [ -L "$2" ]; then echo "Already exists" >&2; exit 1; fi; mv -- "$1" "$2"', "files-mv", fullOld, fullNew], { on });
+      return await exec("sh", ["-c", posixScript, "files-mv", fullOld, fullNew], { on });
     } catch (e) {
       if (on && isMissingSh(e)) return runPs();
       throw e;
@@ -1121,6 +1155,11 @@ export default class Files extends View {
   }
 
   async renameItem(oldRel, newName, cx, target = this.actionTarget()) {
+    if (!isValidEntryName(newName)) {
+      this.showNotice("Invalid name", "error", 2500);
+      cx.notify();
+      return;
+    }
     const parent = oldRel.includes("/") ? oldRel.slice(0, oldRel.lastIndexOf("/")) : "";
     const newRel = parent ? `${parent}/${newName}` : newName;
     if (newRel === oldRel) return;
@@ -1380,6 +1419,7 @@ export default class Files extends View {
         this.repoFiles = null;
         this.selected = new Set();
         this.anchor = null;
+        this.cursor = null;
         if (context) { context.catchUp = true; context.dirtyAt = Date.now() + 1; }
         this.showNotice(this.deleteNoticeTitle(items.length, winLocal), "success", 1600);
         this.refresh(cx);
@@ -1404,17 +1444,39 @@ export default class Files extends View {
     return isPdfFile(path);
   }
 
-  async getFileStamp(srcPath, on = null) {
-    if (!on && this.isWindowsLocal()) {
-      const s = psQuote(srcPath);
-      const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${s}' -PathType Leaf) { $i = Get-Item -LiteralPath '${s}'; '{0}:{1}' -f $i.LastWriteTimeUtc.Ticks, $i.Length }`;
-      const r = await exec("powershell", ["-NoProfile", "-Command", cmd]);
-      if (r.code !== 0) return null;
-      return r.stdout.trim() || null;
+  isWindowsWsl() {
+    return !this.on && window()?.platform === "windows" && Boolean(settings()?.wsl);
+  }
+
+  close() {
+    this.code?.release?.();
+    this.code = null;
+    this.filterInput?.release?.();
+    this.filterInput = null;
+    this.treeScroll?.release?.();
+    this.treeScroll = null;
+    this.context?.watch?.pending?.cancel?.();
+    if (this.activeMenuToken) {
+      menuBus.delete(this.activeMenuToken);
+      this.activeMenuToken = null;
     }
-    const r = await exec("sh", ["-c", '[ -f "$1" ] || exit 0; stat -c "%Y:%s" "$1" 2>/dev/null || stat -f "%m:%z" "$1" 2>/dev/null', "files-stat", srcPath], { on });
-    if (r.code !== 0) return null;
-    return r.stdout.trim() || null;
+  }
+
+  async getFileStamp(srcPath, on = null) {
+    const runPs = async () => {
+      const s = psQuote(psPath(srcPath));
+      const cmd = `$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath '${s}' -PathType Leaf) { $i = Get-Item -LiteralPath '${s}'; '{0}:{1}' -f $i.LastWriteTimeUtc.Ticks, $i.Length }`;
+      const r = await exec("powershell", ["-NoProfile", "-Command", cmd], { on });
+      return r.code === 0 ? (r.stdout.trim() || null) : null;
+    };
+    if (!on && this.isWindowsLocal()) return runPs();
+    try {
+      const r = await exec("sh", ["-c", '[ -f "$1" ] || exit 0; stat -c "%Y:%s" "$1" 2>/dev/null || stat -f "%m:%z" "$1" 2>/dev/null', "files-stat", srcPath], { on });
+      return r.code === 0 ? (r.stdout.trim() || null) : null;
+    } catch (e) {
+      if (on && isMissingSh(e)) return runPs();
+      return null;
+    }
   }
 
   async getImageStamp(srcPath) {
@@ -1428,12 +1490,12 @@ export default class Files extends View {
     await writeTextFile(b64Path, b64, null);
     if (window()?.platform === "windows") {
       const d = psQuote(psPath(previewDir)), s = psQuote(psPath(b64Path)), out = psQuote(psPath(dstPath));
-      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Get-ChildItem -LiteralPath '${d}' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; try { [System.IO.File]::WriteAllBytes('${out}', [Convert]::FromBase64String([System.IO.File]::ReadAllText('${s}'))) } finally { Remove-Item -LiteralPath '${s}' -Force -ErrorAction SilentlyContinue }`;
+      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; try { [System.IO.File]::WriteAllBytes('${out}', [Convert]::FromBase64String([System.IO.File]::ReadAllText('${s}'))) } finally { Remove-Item -LiteralPath '${s}' -Force -ErrorAction SilentlyContinue }`;
       const r = await exec("powershell", ["-NoProfile", "-Command", cmd], { timeout: 15000 });
       if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot decode PDF preview").trim());
       return;
     }
-    const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/* && (base64 -d < "$2" > "$3" 2>/dev/null || base64 -D < "$2" > "$3"); rc=$?; rm -f "$2"; exit $rc', "files-pdf-b64", previewDir, b64Path, dstPath], { timeout: 15000 });
+    const r = await exec("sh", ["-c", 'mkdir -p "$1" && (base64 -d < "$2" > "$3" 2>/dev/null || base64 -D < "$2" > "$3"); rc=$?; rm -f "$2"; exit $rc', "files-pdf-b64", previewDir, b64Path, dstPath], { timeout: 15000 });
     if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot decode PDF preview").trim());
   }
 
@@ -1458,11 +1520,12 @@ export default class Files extends View {
 
   async stagePdfPreview(srcPath, page, on) {
     const reqPage = Math.max(1, Math.floor(Number(page) || 1));
-    const cacheName = `pdf-${Date.now()}-${reqPage}.png`;
+    previewSeq += 1;
+    const cacheName = `pdf-${Date.now()}-${previewSeq}-${reqPage}.png`;
     const rel = `mods/files-edited/.preview/${cacheName}`;
     const previewDir = `${appHome().replace(/\\/g, "/").replace(/\/+$/, "")}/mods/files-edited/.preview`;
     const dstPath = `${previewDir}/${cacheName}`;
-    const meta = on
+    const meta = (on || this.isWindowsWsl())
       ? await this.stageRemotePdfPreview(srcPath, reqPage, on, previewDir, cacheName)
       : await this.stageLocalPdfPreview(srcPath, reqPage, previewDir, dstPath);
     return { rel, ...meta, page: clampPdfPage(reqPage, meta.pages) };
@@ -1576,20 +1639,33 @@ export default class Files extends View {
     cx.notify();
   }
 
+  async stageWslImagePreview(srcPath, previewDir, cacheName, rel) {
+    const r = await exec("sh", ["-c", 'printf "%s|%s\\n" "$(wc -c < "$1" | tr -d " ")" "$(stat -c "%Y:%s" "$1" 2>/dev/null || true)"; base64 < "$1" | tr -d "\\r\\n"; printf "\\n"', "files-img-wsl", srcPath]);
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
+    const lines = String(r.stdout ?? "").split(/\r?\n/);
+    const [lenStr, stamp] = (lines[0] ?? "").trim().split("|");
+    const b64 = lines.slice(1).join("").trim();
+    if (!b64) throw new Error("Empty image data");
+    await this.writeLocalPreviewBase64(previewDir, cacheName, b64);
+    return { rel, size: Number(lenStr), stamp: stamp || null };
+  }
+
   async stageImagePreview(srcPath, ext) {
-    const cacheName = `p-${Date.now()}.${ext}`;
+    previewSeq += 1;
+    const cacheName = `p-${Date.now()}-${previewSeq}.${ext}`;
     const rel = `mods/files-edited/.preview/${cacheName}`;
     const previewDir = `${appHome().replace(/\\/g, "/").replace(/\/+$/, "")}/mods/files-edited/.preview`;
     const dstPath = `${previewDir}/${cacheName}`;
+    if (this.isWindowsWsl()) return this.stageWslImagePreview(srcPath, previewDir, cacheName, rel);
     if (this.isWindowsLocal()) {
       const s = psQuote(srcPath), d = psQuote(previewDir), out = psQuote(dstPath);
-      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Get-ChildItem -LiteralPath '${d}' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath '${s}' -Destination '${out}' -Force; $i = Get-Item -LiteralPath '${s}'; '{0}|{1}' -f $i.Length, $i.LastWriteTimeUtc.Ticks`;
+      const cmd = `$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${d}' | Out-Null; Copy-Item -LiteralPath '${s}' -Destination '${out}' -Force; $i = Get-Item -LiteralPath '${s}'; '{0}|{1}' -f $i.Length, $i.LastWriteTimeUtc.Ticks`;
       const r = await exec("powershell", ["-NoProfile", "-Command", cmd]);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
       const [lenStr, ticks] = r.stdout.trim().split("|");
       return { rel, size: Number(lenStr), stamp: ticks ? `${ticks}:${lenStr}` : null };
     }
-    const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/* && cp -- "$2" "$3" && printf "%s|%s" "$(wc -c < "$2" | tr -d " ")" "$(stat -c "%Y:%s" "$2" 2>/dev/null || stat -f "%m:%z" "$2" 2>/dev/null)"', "files-img", previewDir, srcPath, dstPath]);
+    const r = await exec("sh", ["-c", 'mkdir -p "$1" && cp -- "$2" "$3" && printf "%s|%s" "$(wc -c < "$2" | tr -d " ")" "$(stat -c "%Y:%s" "$2" 2>/dev/null || stat -f "%m:%z" "$2" 2>/dev/null)"', "files-img", previewDir, srcPath, dstPath]);
     if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot load image").trim());
     const [lenStr, stamp] = r.stdout.trim().split("|");
     return { rel, size: Number(lenStr), stamp: stamp || null };
@@ -1602,6 +1678,10 @@ export default class Files extends View {
       try {
         if (this.isWindowsLocal()) {
           await exec("powershell", ["-NoProfile", "-Command", `Start-Process -FilePath '${psQuote(target)}'`]);
+        } else if (this.isWindowsWsl()) {
+          const w = await exec("sh", ["-c", 'wslpath -w "$1"', "files-wslpath", target]);
+          const winTarget = w.code === 0 ? w.stdout.trim() : target;
+          await exec("powershell", ["-NoProfile", "-Command", `Start-Process -FilePath '${psQuote(winTarget)}'`]);
         } else {
           await exec("sh", ["-c", 'open "$1" 2>/dev/null || xdg-open "$1" >/dev/null 2>&1 &', "files-open", target]);
         }
@@ -1632,16 +1712,17 @@ export default class Files extends View {
   loadImage(path, context, root, cx) {
     const ext = (path.split(".").pop() || "png").toLowerCase();
     const isSvg = ext === "svg";
+    const reqId = (this.fileReqId = (this.fileReqId || 0) + 1);
     cx.spawn(async cx => {
       try {
         const [staged, svgText] = await Promise.all([
           this.stageImagePreview(this.absPath(path), ext),
           isSvg ? readTextFile(under(root, path), { on: null }).catch(() => null) : Promise.resolve(null),
         ]);
-        if (this.file !== path || !this.current(context)) return;
+        if (this.file !== path || !this.current(context) || this.fileReqId !== reqId) return;
         this.applyImageResult(path, ext, isSvg, staged, svgText);
       } catch {
-        if (this.file === path && this.current(context)) this.fileError = "Cannot preview this image";
+        if (this.file === path && this.current(context) && this.fileReqId === reqId) this.fileError = "Cannot preview this image";
       } finally {
         cx.notify();
       }
@@ -1699,7 +1780,7 @@ export default class Files extends View {
       } catch {
         // Keep the existing PDF preview visible on transient read errors.
       } finally {
-        if (this.file === path) this.fileReloading = false;
+        if (this.context === context && this.file === path) this.fileReloading = false;
       }
     });
   }
@@ -1845,6 +1926,7 @@ export default class Files extends View {
     this.pdfFallbackNote = null;
     this.pdfReqId = (this.pdfReqId || 0) + 1;
     this.pdfTextReqId = (this.pdfTextReqId || 0) + 1;
+    this.fileReqId = (this.fileReqId || 0) + 1;
     this.fileOriginal = null;
     this.fileDirty = false;
     this.fileSaving = false;
@@ -1855,13 +1937,14 @@ export default class Files extends View {
   }
 
   loadText(path, context, root, on, cx) {
+    const reqId = (this.fileReqId = (this.fileReqId || 0) + 1);
     cx.spawn(async cx => {
       try {
         const text = await readTextFile(under(root, path), { on });
-        if (this.file !== path || !this.current(context)) return;
+        if (this.file !== path || !this.current(context) || this.fileReqId !== reqId || this.fileDirty) return;
         this.applyTextContent(path, text, on);
       } catch {
-        if (this.file === path && this.current(context)) {
+        if (this.file === path && this.current(context) && this.fileReqId === reqId) {
           this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
         }
       } finally {
@@ -1895,11 +1978,26 @@ export default class Files extends View {
     this.loadText(path, context, root, on, cx);
   }
 
+  applySavedState(next, context) {
+    this.fileOriginal = next;
+    const current = this.code?.value() ?? next;
+    this.fileDirty = current !== next;
+    this.confirmBackFile = null;
+    this.confirmBackUntil = 0;
+    if (this.mdText !== null) this.mdText = current;
+    if (context) {
+      context.catchUp = true;
+      context.dirtyAt = Date.now() + 1;
+    }
+    this.showNotice("Saved", "success", 1400);
+  }
+
   saveFile(cx) {
     if (!this.file || !this.code || this.on || this.fileTruncated || this.fileSaving) return;
     const next = this.code.value();
     const expected = this.fileOriginal;
     if (next === expected) return;
+    const context = this.context;
     const targetPath = this.absPath(this.file);
     const activeFile = this.file;
     this.fileSaving = true;
@@ -1907,22 +2005,14 @@ export default class Files extends View {
     cx.spawn(async cx => {
       try {
         await writeTextFile(targetPath, next, expected);
-        if (this.file !== activeFile) return;
-        this.fileOriginal = next;
-        const current = this.code?.value() ?? next;
-        this.fileDirty = current !== next;
-        this.confirmBackFile = null;
-        this.confirmBackUntil = 0;
-        if (this.mdText !== null) this.mdText = current;
-        if (this.context) {
-          this.context.catchUp = true;
-          this.context.dirtyAt = Date.now() + 1;
-        }
-        this.showNotice("Saved", "success", 1400);
+        if (this.context !== context || this.file !== activeFile) return;
+        this.applySavedState(next, context);
       } catch (e) {
-        this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3200);
+        if (this.context === context) {
+          this.showNotice(String(e.message || e).split(/\r?\n/)[0], "error", 3200);
+        }
       } finally {
-        this.fileSaving = false;
+        if (this.context === context && this.file === activeFile) this.fileSaving = false;
         cx.notify();
       }
     });
@@ -2000,24 +2090,26 @@ export default class Files extends View {
       .when(Boolean(badge), el => el.child(badge));
   }
 
-  matchesFilter(prefix, entry, query) {
+  matchesFilter(prefix, entry, query, cache = null) {
     const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (path.toLowerCase().includes(query)) return true;
-    if (!entry.dir) return false;
-    return (this.entries.get(path) ?? []).some(child => this.matchesFilter(path, child, query));
+    if (cache?.has(path)) return cache.get(path);
+    const hit = path.toLowerCase().includes(query)
+      || (entry.dir && (this.entries.get(path) ?? []).some(child => this.matchesFilter(path, child, query, cache)));
+    if (cache) cache.set(path, hit);
+    return hit;
   }
 
-  collectVisibleRows(prefix, depth, out, query = "") {
+  collectVisibleRows(prefix, depth, out, query = "", filterCache = query ? new Map() : null) {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
-      if (query && !this.matchesFilter(prefix, entry, query)) continue;
+      if (query && !this.matchesFilter(prefix, entry, query, filterCache)) continue;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       this.visiblePaths.push(path);
       this.visibleEntries.set(path, entry);
       out.push({ path, entry, depth });
       const expand = entry.dir && (this.folders.has(path) || Boolean(query && this.entries.has(path)));
-      if (expand) this.collectVisibleRows(path, depth + 1, out, query);
+      if (expand) this.collectVisibleRows(path, depth + 1, out, query, filterCache);
     }
     return out;
   }
@@ -2341,10 +2433,11 @@ export default class Files extends View {
 
   renderMarquee(t) {
     if (!this.dragActive || !this.dragMoved || !this.marqueeStart || !this.marqueeCurrent) return null;
-    const left = Math.max(0, Math.min(this.marqueeStart.x, this.marqueeCurrent.x));
-    const top = Math.max(0, Math.min(this.marqueeStart.y, this.marqueeCurrent.y));
-    const width = Math.abs(this.marqueeCurrent.x - this.marqueeStart.x);
-    const height = Math.abs(this.marqueeCurrent.y - this.marqueeStart.y);
+    const z = settings()?.zoom || 1;
+    const left = Math.max(0, Math.min(this.marqueeStart.x, this.marqueeCurrent.x) / z);
+    const top = Math.max(0, Math.min(this.marqueeStart.y, this.marqueeCurrent.y) / z);
+    const width = Math.abs(this.marqueeCurrent.x - this.marqueeStart.x) / z;
+    const height = Math.abs(this.marqueeCurrent.y - this.marqueeStart.y) / z;
     return div()
       .absolute()
       .left(left)

@@ -35,6 +35,8 @@ const {
   clampPdfPage,
   parsePdfRenderMeta,
   formatPdfMeta,
+  isValidEntryName,
+  parseWindowsCmdDir,
 } = await import("../mods/files-edited/main.js");
 const { default: FilesMenu } = await import("../mods/files-menu/main.js");
 
@@ -54,15 +56,14 @@ function makeCx() {
 function makeAsyncCx() {
   /** @type {Promise<unknown>[]} */
   const pending = [];
-  return {
-    ...makeCx(),
+  return Object.assign(makeCx(), {
     pending,
     spawn(fn) {
       const p = Promise.resolve(fn(this));
       pending.push(p);
       return p;
     },
-  };
+  });
 }
 
 function makeFiles({ root = "D:\\Project\\demo", on = undefined, selected = [], visiblePaths = [] } = {}) {
@@ -901,6 +902,205 @@ describe("Files + FilesMenu integration", () => {
       resolvers[0]({ code: 0, stdout: "Deduped text", stderr: "" });
       await cx.pending.at(-1);
       assert.equal(f.code.value(), "Deduped text");
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("validates entry names and rejects path traversal in create/rename", () => {
+    assert.equal(isValidEntryName("hello.txt"), true);
+    assert.equal(isValidEntryName(".env"), true);
+    assert.equal(isValidEntryName(""), false);
+    assert.equal(isValidEntryName("."), false);
+    assert.equal(isValidEntryName(".."), false);
+    assert.equal(isValidEntryName("a/b.txt"), false);
+    assert.equal(isValidEntryName("a\\b.txt"), false);
+
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k-val", cwd: f.root, on: null };
+    const cx = makeAsyncCx();
+    let execCalled = false;
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = { ...previous, exec: async () => { execCalled = true; return { code: 0, stdout: "", stderr: "" }; } };
+    try {
+      f.createNewFile("", "../evil.txt", cx);
+      assert.equal(execCalled, false);
+      assert.equal(f.notice.level, "error");
+
+      f.notice = null;
+      f.renameItem("a/b.txt", "..", cx);
+      assert.equal(execCalled, false);
+      assert.equal(f.notice.level, "error");
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("saveFile ignores completion and preserves fileSaving after switching context", async () => {
+    const f = makeFiles({ root: "D:\\Project\\repoA" });
+    const ctxA = { key: "repoA", cwd: "D:\\Project\\repoA", on: null };
+    const ctxB = { key: "repoB", cwd: "D:\\Project\\repoB", on: null };
+    f.context = ctxA;
+    f.current = ctx => ctx === f.context;
+    f.file = "README.md";
+    f.fileOriginal = "old A";
+    f.fileDirty = true;
+    f.code = { value: () => "new A", release() {} };
+    const cx = makeAsyncCx();
+
+    let resolveWrite;
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      writeTextFile: () => new Promise(r => { resolveWrite = r; }),
+    };
+
+    try {
+      f.saveFile(cx);
+      assert.equal(f.fileSaving, true);
+
+      f.context = ctxB;
+      f.root = ctxB.cwd;
+      f.file = "README.md";
+      f.fileOriginal = "old B";
+      f.fileDirty = true;
+      f.fileSaving = true;
+      f.code = { value: () => "new B", release() {} };
+
+      resolveWrite();
+      await cx.pending.at(-1);
+
+      assert.equal(f.fileOriginal, "old B");
+      assert.equal(f.fileDirty, true);
+      assert.equal(f.fileSaving, true);
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("loadText ignores stale response after re-opening with a dirty draft", async () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k-load", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    const cx = makeAsyncCx();
+
+    let resolveRead;
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      readTextFile: () => new Promise(r => { resolveRead = r; }),
+    };
+
+    try {
+      f.show("app.js", cx);
+      f.show("app.js", cx, { value: "unsaved edit", original: "disk old", mdRaw: false });
+      assert.equal(f.code.value(), "unsaved edit");
+
+      resolveRead("stale disk content");
+      await cx.pending[0];
+      assert.equal(f.code.value(), "unsaved edit");
+      assert.equal(f.fileDirty, true);
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("Files.close releases native handles, cancels watch, and removes active menuBus token", () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    let released = 0;
+    let watchCancelled = false;
+    f.code = { release() { released += 1; } };
+    f.filterInput = { release() { released += 1; } };
+    f.treeScroll = { release() { released += 1; } };
+    f.context = { key: "k-close", cwd: f.root, on: null, watch: { pending: { cancel() { watchCancelled = true; } } } };
+    f.activeMenuToken = "tok-leak";
+    menuBus.set("tok-leak", { preview: "x" });
+
+    f.close();
+    assert.equal(released, 3);
+    assert.equal(watchCancelled, true);
+    assert.equal(menuBus.has("tok-leak"), false);
+  });
+
+  it("uses base64 staging for PDF in Windows+WSL mode", async () => {
+    currentPlatform = "windows";
+    currentSettings = { wsl: true };
+    const f = makeFiles({ root: "/mnt/d/Project/demo" });
+    f.context = { key: "k-wsl", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    const cx = makeAsyncCx();
+
+    const written = [];
+    f.writeLocalPreviewBase64 = async (dir, name, b64) => {
+      written.push({ dir, name, b64 });
+    };
+    const fakePngB64 = Buffer.from([137, 80, 78, 71]).toString("base64");
+    const execCalls = [];
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: async (cmd, args) => {
+        execCalls.push({ cmd, args });
+        return { code: 0, stdout: `2|1024|10:1024\n${fakePngB64}\n`, stderr: "" };
+      },
+    };
+
+    try {
+      f.show("doc.pdf", cx);
+      await cx.pending.at(-1);
+      assert.equal(written.length, 1);
+      assert.equal(execCalls[0].cmd, "sh");
+      assert.ok(f.pdfSrc.endsWith(".png"));
+    } finally {
+      globalThis.__testHerdr = previous;
+    }
+  });
+
+  it("parseWindowsCmdDir parses dirs and files from fast cmd output and skips .git", () => {
+    const items = parseWindowsCmdDir(".git\r\nmods\r\ntest\r\n__HERDR_FILES__\r\nREADME.md\r\nsync.ps1\r\n");
+    assert.deepEqual(items, [
+      { name: "mods", dir: true },
+      { name: "test", dir: true },
+      { name: "README.md", dir: false },
+      { name: "sync.ps1", dir: false },
+    ]);
+  });
+
+  it("toggle renders folder rows before git check-ignore finishes and keeps entries cached on collapse", async () => {
+    const f = makeFiles({ root: "D:\\Project\\demo" });
+    f.context = { key: "k-fast", cwd: f.root, on: null };
+    f.current = ctx => ctx === f.context;
+    f.repoRoot = f.root;
+    f.pending = new Set();
+    f.entries = new Map([["", [{ name: "src", dir: true }]]]);
+    f.loadFolder = async path => {
+      f.entries.set(path, [{ name: "index.js", dir: false }, { name: "app.log", dir: false }]);
+    };
+    const cx = makeAsyncCx();
+
+    let resolveIgnore;
+    const previous = globalThis.__testHerdr;
+    globalThis.__testHerdr = {
+      ...previous,
+      exec: () => new Promise(r => { resolveIgnore = r; }),
+    };
+
+    try {
+      f.toggle("src", cx);
+      // Let loadFolder resolve while git check-ignore is still pending
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.ok(f.entries.has("src"));
+      assert.ok(cx.notified >= 2); // initial toggle + immediate notify after loadFolder
+
+      resolveIgnore({ code: 0, stdout: "src/app.log\n", stderr: "" });
+      await cx.pending.at(-1);
+      assert.equal(f.isPathIgnored("src/app.log"), true);
+
+      // Collapse must keep cached entries so re-expanding is instant
+      f.toggle("src", cx);
+      assert.equal(f.folders.has("src"), false);
+      assert.ok(f.entries.has("src"));
     } finally {
       globalThis.__testHerdr = previous;
     }

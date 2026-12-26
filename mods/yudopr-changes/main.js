@@ -59,7 +59,40 @@ const key = () => JSON.stringify(location());
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
 // the folder watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+function countLines(text) {
+  if (!text) return 0;
+  let count = 1, idx = text.indexOf("\n");
+  while (idx !== -1) {
+    count += 1;
+    idx = text.indexOf("\n", idx + 1);
+  }
+  return text.endsWith("\n") ? count - 1 : count;
+}
+
+function takeLines(text, limit = 1500, startPrefix = null) {
+  if (!text) return [];
+  let pos = 0;
+  if (startPrefix) {
+    if (!text.startsWith(startPrefix)) {
+      const hit = text.indexOf(`\n${startPrefix}`);
+      if (hit < 0) return null;
+      pos = hit + 1;
+    }
+  }
+  const out = [];
+  const endLimit = text.endsWith("\n") ? text.length - 1 : text.length;
+  while (pos <= endLimit && out.length < limit) {
+    const nl = text.indexOf("\n", pos);
+    const stop = nl === -1 || nl > endLimit ? endLimit : nl;
+    let line = text.slice(pos, stop);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    out.push(line);
+    if (nl === -1 || nl >= endLimit) break;
+    pos = nl + 1;
+  }
+  return out;
+}
+const clipLine = line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line;
 const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
 
 // Keep room for spacing marks and give wide glyphs at least two columns.
@@ -111,8 +144,8 @@ function parseNumstat(results) {
     for (const entry of result.stdout.split("\0")) {
       const [a, d, ...parts] = entry.split("\t");
       if (!parts.length) continue;
-      const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
-      stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+      const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0, binary: false };
+      stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: Boolean(old.binary || a === "-") };
     }
   }
   return stats;
@@ -240,9 +273,12 @@ export default class Changes extends View {
     this.error = null; this.note = null; this.notice = null;
     this.closed = false; this.limited = false;
     this.branch = null; this.ahead = 0; this.behind = 0; this.hasUpstream = false;
-    this.stashCount = 0; this.commits = []; this.commitsLoaded = false; this.selectedCommit = null;
+    this.stashCount = 0; this.commits = []; this.commitsLoaded = false; this.loadingCommits = false; this.selectedCommit = null;
     this.confirmDiscard = null; this.confirmDiscardUntil = 0;
     this.loading = false;
+    this.busy = false;
+    this.action = null;
+    this.diffSeq = (this.diffSeq || 0) + 1;
   }
 
   prepareRequest(context, visiting, force, now) {
@@ -371,27 +407,31 @@ export default class Changes extends View {
     cx.spawn(async (cx) => this.performRefresh(cwd, on, request, context, cx));
   }
 
-  async load(path, context) {
-    const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
-    if (!file) return;
-    let lines;
+  isCurrentDiff(context, mode, seq) {
+    return this.current(context) && this.viewMode === mode && this.diffSeq === seq;
+  }
+
+  async readDiffLines(file, path, root, on) {
     if (file.fresh || (!this.hasHead && file.status === "A")) {
       const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
-      if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
-      else if (text.includes("\0")) lines = ["Binary file · no text diff"];
-      else {
-        file.add = countLines(text);
-        lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
-      }
-    } else {
-      const r = await exec("git", [...READ, "diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
-      if (r.code !== 0) throw new Error(r.stderr);
-      const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-      const fallback = file.binary ? "Binary file changed" : "No text diff available";
-      lines = first < 0 ? [fallback] : all.slice(first);
+      if (text === null) return ["Cannot preview this file (binary, too large, or unreadable)"];
+      if (text.includes("\0")) return ["Binary file · no text diff"];
+      file.add = countLines(text);
+      return [`@@ -0,0 +1,${file.add} @@`, ...takeLines(text.slice(0, 400000), 1499).map(l => `+${l}`)];
     }
-    if (this.current(context) && this.open === path) {
-      this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    const r = await exec("git", [...READ, "diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
+    if (r.code !== 0) throw new Error(r.stderr);
+    const hunk = takeLines(r.stdout, 1500, "@@");
+    if (hunk !== null) return hunk;
+    return [file.binary ? "Binary file changed" : "No text diff available"];
+  }
+
+  async load(path, context, seq = this.diffSeq) {
+    const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
+    if (!file) return;
+    const lines = await this.readDiffLines(file, path, root, on);
+    if (this.isCurrentDiff(context, "changes", seq) && this.open === path) {
+      this.setLines(lines.slice(0, 1500).map(clipLine));
     }
   }
 
@@ -411,9 +451,10 @@ export default class Changes extends View {
     this.open = this.open === path ? null : path; this.setLines([]); this.note = null;
     this.closed = !this.open;
     const context = this.context;
+    const seq = (this.diffSeq = (this.diffSeq || 0) + 1);
     if (this.open) cx.spawn(async (cx) => {
-      try { await this.load(path, context); }
-      catch (e) { if (this.current(context) && this.open === path) this.note = `Cannot preview this diff (too large or unreadable): ${e}`; }
+      try { await this.load(path, context, seq); }
+      catch (e) { if (this.current(context) && this.open === path && this.viewMode === "changes" && this.diffSeq === seq) this.note = `Cannot preview this diff (too large or unreadable): ${e}`; }
       cx.notify();
     });
     cx.notify();
@@ -456,6 +497,13 @@ export default class Changes extends View {
     this.notice = { text, level, until: Date.now() + durationMs };
   }
 
+  async execGitCommands(commands, label, root, on) {
+    for (const args of commands) {
+      const r = await exec("git", gitActionArgs(args), { cwd: root, on });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout || `${label} failed`).trim());
+    }
+  }
+
   runGitAction(kind, label, commands, okText, cx) {
     if (!this.root || this.busy || this.loading || this.context?.key !== key()) return;
     const root = this.root, on = this.on, context = this.context;
@@ -465,10 +513,7 @@ export default class Changes extends View {
     this.notice = null;
     cx.spawn(async (cx) => {
       try {
-        for (const args of commands) {
-          const r = await exec("git", gitActionArgs(args), { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout || `${label} failed`).trim());
-        }
+        await this.execGitCommands(commands, label, root, on);
         if (this.current(context)) {
           if (kind === "commit") { this.message = ""; this.input.set_value(""); }
           this.setNotice(okText, "success", 2500);
@@ -476,9 +521,11 @@ export default class Changes extends View {
       } catch (e) {
         if (this.current(context)) this.note = `${label} failed: ${String(e.message || e).split(/\r?\n/)[0]}`;
       } finally {
-        this.busy = false;
-        this.action = null;
-        this.refresh(cx, true);
+        if (this.context === context) {
+          this.busy = false;
+          this.action = null;
+          this.refresh(cx, true);
+        }
         cx.notify();
       }
     });
@@ -543,20 +590,30 @@ export default class Changes extends View {
     this.runGitAction("pop", "Stash pop", [["stash", "pop"]], "Popped stash", cx);
   }
 
+  pickDefaultHistoryCommit(cx) {
+    if (!this.commits.length) return false;
+    const keep = this.selectedCommit && this.commits.some(c => c.hash === this.selectedCommit);
+    const target = keep ? this.selectedCommit : this.commits[0].hash;
+    this.pickCommit(target, cx);
+    return true;
+  }
+
   loadHistoryCommits(cx) {
-    if (!this.root) return;
+    if (!this.root || this.loadingCommits) return;
     const root = this.root, on = this.on, context = this.context;
     const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+    this.loadingCommits = true;
     cx.spawn(async cx => {
-      const commits = await this.loadCommitsList(git);
-      if (!this.current(context)) return;
-      this.commits = commits;
-      this.commitsLoaded = true;
-      if (this.viewMode === "history" && commits.length && !this.selectedCommit) {
-        this.pickCommit(commits[0].hash, cx);
-        return;
+      try {
+        const commits = await this.loadCommitsList(git);
+        if (!this.current(context)) return;
+        this.commits = commits;
+        this.commitsLoaded = true;
+        if (this.viewMode === "history" && this.pickDefaultHistoryCommit(cx)) return;
+      } finally {
+        if (this.context === context) this.loadingCommits = false;
+        cx.notify();
       }
-      cx.notify();
     });
   }
 
@@ -565,21 +622,19 @@ export default class Changes extends View {
     this.viewMode = mode;
     this.note = null;
     this.setLines([]);
+    const seq = (this.diffSeq = (this.diffSeq || 0) + 1);
     if (mode === "history") {
       if (!this.commitsLoaded) {
         this.loadHistoryCommits(cx);
         cx.notify();
         return;
       }
-      if (this.commits.length && !this.selectedCommit) {
-        this.pickCommit(this.commits[0].hash, cx);
-        return;
-      }
+      if (this.pickDefaultHistoryCommit(cx)) return;
     }
     if (mode === "changes" && this.open) {
       const context = this.context;
       cx.spawn(async cx => {
-        try { await this.load(this.open, context); }
+        try { await this.load(this.open, context, seq); }
         catch { /* ignore */ }
         cx.notify();
       });
@@ -592,17 +647,16 @@ export default class Changes extends View {
     this.setLines([]);
     this.note = null;
     const root = this.root, on = this.on, context = this.context;
+    const seq = (this.diffSeq = (this.diffSeq || 0) + 1);
     if (!root || !hash) { cx.notify(); return; }
     cx.spawn(async cx => {
       try {
         const r = await exec("git", [...READ, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "-p", hash], { cwd: root, on });
-        if (!this.current(context) || this.selectedCommit !== hash || this.viewMode !== "history") return;
+        if (!this.isCurrentDiff(context, "history", seq) || this.selectedCommit !== hash) return;
         if (r.code !== 0) throw new Error(r.stderr || "Cannot load commit");
-        const lines = r.stdout.replace(/\n$/, "").split("\n").slice(0, 1500)
-          .map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line);
-        this.setLines(lines);
+        this.setLines(takeLines(r.stdout, 1500).map(clipLine));
       } catch (e) {
-        if (this.current(context) && this.selectedCommit === hash) {
+        if (this.isCurrentDiff(context, "history", seq) && this.selectedCommit === hash) {
           this.note = `Cannot load commit: ${String(e.message || e).split(/\r?\n/)[0]}`;
         }
       } finally {
